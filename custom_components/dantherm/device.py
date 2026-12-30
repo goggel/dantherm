@@ -1786,34 +1786,34 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
     async def set_bypass_damper(self, state: int | None = None) -> None:
         """Move the bypass damper, given the opening or closing state."""
 
-        async def toggle_bypass_damper() -> None:
-            """Toggle the bypass damper state."""
-            if self._active_unit_mode is None:
-                raise HomeAssistantError(
-                    "Cannot move the bypass damper: active unit mode is unknown"
-                )
-            if (
-                self._active_unit_mode & ActiveUnitMode.ManualBypass
-                == ActiveUnitMode.ManualBypass
-            ):
-                await self.set_active_unit_mode(ActiveUnitMode.DeselectManualBypass)
-            else:
-                await self.set_active_unit_mode(ActiveUnitMode.SelectManualBypass)
+        active_mode = await self.async_get_active_unit_mode()
+        if active_mode is None:
+            raise HomeAssistantError(
+                "Cannot move the bypass damper: active unit mode is unknown"
+            )
+        manual_bypass = (
+            active_mode & ActiveUnitMode.ManualBypass == ActiveUnitMode.ManualBypass
+        )
+        damper = await self.async_get_bypass_damper()
 
         if state == BypassDamperState.Opening:
-            if self._bypass_damper not in (
+            if not manual_bypass and damper not in (
                 BypassDamperState.InProgress,
                 BypassDamperState.Opened,
                 BypassDamperState.Opening,
             ):
-                await toggle_bypass_damper()
+                await self.set_active_unit_mode(ActiveUnitMode.SelectManualBypass)
         elif state == BypassDamperState.Closing:
-            if self._bypass_damper not in (
+            if manual_bypass:
+                # The unit can accept a manual bypass without opening the damper,
+                # so end it even if the damper is still closed.
+                await self.set_active_unit_mode(ActiveUnitMode.DeselectManualBypass)
+            elif damper not in (
                 BypassDamperState.InProgress,
                 BypassDamperState.Closed,
                 BypassDamperState.Closing,
             ):
-                await toggle_bypass_damper()
+                await self.set_active_unit_mode(ActiveUnitMode.SelectManualBypass)
 
     async def set_humidity_setpoint(self, value: int) -> None:
         """Set humidity setpoint."""
