@@ -40,10 +40,8 @@ async def test_init_fails_when_hac_components_unavailable(
 ) -> None:
     """Setup should retry when HAC components cannot be read."""
     device = DanthermDevice(
-        hass, "TestDevice", "localhost", 502, 1, 5, standard_config_entry
+        hass, "TestDevice", "localhost", MagicMock(), 5, standard_config_entry
     )
-    client = MagicMock()
-    device._client = client
     device._attr_available = True
 
     with (
@@ -68,8 +66,6 @@ async def test_init_fails_when_hac_components_unavailable(
     ):
         await device.async_init_and_connect()
 
-    client.close.assert_called_once_with()
-    assert device._client is None
     assert device._attr_available is False
 
 
@@ -91,7 +87,7 @@ async def test_build_operation_selections_filters_automatic(
 ) -> None:
     """Operation selections should only include automatic with a sensor."""
     device = DanthermDevice(
-        hass, "TestDevice", "localhost", 502, 1, 5, standard_config_entry
+        hass, "TestDevice", "localhost", MagicMock(), 5, standard_config_entry
     )
     device.installed_components = installed_components
     device.hac1_installed_components = hac1_installed_components
@@ -112,7 +108,7 @@ async def test_build_operation_selections_requires_confirmed_fireplace(
 ) -> None:
     """Fireplace mode should be excluded unless its register confirms support."""
     device = DanthermDevice(
-        hass, "TestDevice", "localhost", 502, 1, 5, standard_config_entry
+        hass, "TestDevice", "localhost", MagicMock(), 5, standard_config_entry
     )
 
     with patch.object(
@@ -130,7 +126,7 @@ async def test_build_operation_selections_retries_unknown_fireplace(
 ) -> None:
     """An unreadable fireplace capability should fail setup retryably."""
     device = DanthermDevice(
-        hass, "TestDevice", "localhost", 502, 1, 5, standard_config_entry
+        hass, "TestDevice", "localhost", MagicMock(), 5, standard_config_entry
     )
 
     with (
@@ -142,7 +138,6 @@ async def test_build_operation_selections_retries_unknown_fireplace(
         await device.async_build_operation_selections()
 
     assert device._fireplace_present is None
-    assert device._client is None
     assert device._attr_available is False
 
 
@@ -152,7 +147,7 @@ async def test_build_operation_selections_filters_device_features(
 ) -> None:
     """Operation selections should reflect week program and fireplace support."""
     device = DanthermDevice(
-        hass, "TestDevice", "localhost", 502, 1, 5, standard_config_entry
+        hass, "TestDevice", "localhost", MagicMock(), 5, standard_config_entry
     )
 
     with patch.object(
@@ -197,8 +192,7 @@ async def test_carbon_dioxide_sensor_filtering(hass: HomeAssistant) -> None:
         hass,
         "TestDevice",
         "localhost",
-        1,
-        1,
+        MagicMock(),
         5,
         MockConfigEntry(domain="dantherm"),
     )
@@ -223,8 +217,7 @@ async def test_sensor_filtering_accepts_sustained_change(
         hass,
         "TestDevice",
         "localhost",
-        1,
-        1,
+        MagicMock(),
         5,
         MockConfigEntry(domain="dantherm"),
     )
@@ -248,8 +241,7 @@ async def test_carbon_dioxide_sensor_filtering_disabled(
         hass,
         "TestDevice",
         "localhost",
-        1,
-        1,
+        MagicMock(),
         5,
         MockConfigEntry(domain="dantherm"),
     )
@@ -275,7 +267,7 @@ async def test_set_alarm_reset_dismisses_notification(hass: HomeAssistant) -> No
         discovery_keys={},
         subentries_data={},
     )
-    device = DanthermDevice(hass, "Dev", "localhost", 1, 1, 5, entry)
+    device = DanthermDevice(hass, "Dev", "localhost", MagicMock(), 5, entry)
     device._alarm = 7
 
     with (
@@ -312,7 +304,7 @@ async def test_set_filter_reset_dismisses_notification(hass: HomeAssistant) -> N
         discovery_keys={},
         subentries_data={},
     )
-    device = DanthermDevice(hass, "Dev", "localhost", 1, 1, 5, entry)
+    device = DanthermDevice(hass, "Dev", "localhost", MagicMock(), 5, entry)
 
     with (
         patch(
@@ -346,7 +338,7 @@ async def test_alarm_notification(hass: HomeAssistant) -> None:
         discovery_keys={},
         subentries_data={},
     )
-    device = DanthermDevice(hass, "TestDevice", "localhost", 1, 1, 5, config_entry)
+    device = DanthermDevice(hass, "TestDevice", "localhost", MagicMock(), 5, config_entry)
     device._options = {}  # Ensure notifications are not disabled
     device._alarm = 0  # Simulate previous alarm state
     device._alarm_test_cycle_started_at = monotonic() - 61
@@ -388,7 +380,7 @@ async def test_event_entity_uses_base_lifecycle_and_registers_device(
         discovery_keys={},
         subentries_data={},
     )
-    device = DanthermDevice(hass, "TestDevice", "localhost", 1, 1, 5, config_entry)
+    device = DanthermDevice(hass, "TestDevice", "localhost", MagicMock(), 5, config_entry)
     device.coordinator = MagicMock()
     device.coordinator.async_add_entity = AsyncMock()
     device.coordinator.async_remove_entity = AsyncMock()
@@ -444,7 +436,7 @@ async def test_alarm_event_includes_alarm_code_and_alarm_text(
         discovery_keys={},
         subentries_data={},
     )
-    device = DanthermDevice(hass, "TestDevice", "localhost", 1, 1, 5, config_entry)
+    device = DanthermDevice(hass, "TestDevice", "localhost", MagicMock(), 5, config_entry)
     device._options = {}
     device._alarm = 0
     device._alarm_test_cycle_started_at = monotonic() - 61
@@ -487,7 +479,7 @@ async def test_filter_remain_notification(hass: HomeAssistant) -> None:
         discovery_keys={},
         subentries_data={},
     )
-    device = DanthermDevice(hass, "TestDevice", "localhost", 1, 1, 5, config_entry)
+    device = DanthermDevice(hass, "TestDevice", "localhost", MagicMock(), 5, config_entry)
     device._options = {}  # Ensure notifications are not disabled
 
     # Mock coordinator with is_entity_installed returning True
@@ -529,7 +521,7 @@ async def test_set_night_mode_start_time_valid(hass: HomeAssistant) -> None:
         discovery_keys={},
         subentries_data={},
     )
-    device = DanthermDevice(hass, "Dev", "localhost", 1, 1, 5, entry)
+    device = DanthermDevice(hass, "Dev", "localhost", MagicMock(), 5, entry)
 
     with patch.object(device, "_write_holding_uint32", new=AsyncMock()) as mock_write:
         await device.set_night_mode_start_time("22:15")
@@ -557,7 +549,7 @@ async def test_set_night_mode_start_time_invalid(hass: HomeAssistant) -> None:
         discovery_keys={},
         subentries_data={},
     )
-    device = DanthermDevice(hass, "Dev", "localhost", 1, 1, 5, entry)
+    device = DanthermDevice(hass, "Dev", "localhost", MagicMock(), 5, entry)
 
     with patch.object(device, "_write_holding_uint32", new=AsyncMock()) as mock_write:
         await device.set_night_mode_start_time("99:99")
@@ -569,7 +561,7 @@ async def test_after_heater_disabled_setpoints_return_false(
 ) -> None:
     """Zero setpoints should be ignored when HRC2 is not installed."""
     device = DanthermDevice(
-        hass, "TestDevice", "localhost", 502, 1, 5, standard_config_entry
+        hass, "TestDevice", "localhost", MagicMock(), 5, standard_config_entry
     )
     entity_states = {
         ATTR_SUPPLY_TEMPERATURE: None,
@@ -594,7 +586,7 @@ async def test_after_heater_missing_temperature_returns_none(
 ) -> None:
     """An enabled setpoint with no corresponding reading should be unknown."""
     device = DanthermDevice(
-        hass, "TestDevice", "localhost", 502, 1, 5, standard_config_entry
+        hass, "TestDevice", "localhost", MagicMock(), 5, standard_config_entry
     )
     entity_states = {
         ATTR_SUPPLY_TEMPERATURE: None,
@@ -619,7 +611,7 @@ async def test_after_heater_active_zone_overrides_unknown_zone(
 ) -> None:
     """One active zone should prove heating despite another unknown zone."""
     device = DanthermDevice(
-        hass, "TestDevice", "localhost", 502, 1, 5, standard_config_entry
+        hass, "TestDevice", "localhost", MagicMock(), 5, standard_config_entry
     )
     entity_states = {
         ATTR_SUPPLY_TEMPERATURE: None,
@@ -642,7 +634,7 @@ async def test_after_heater_checks_room_setpoint_with_hrc2(
 ) -> None:
     """The room setpoint should be checked when HRC2 is installed."""
     device = DanthermDevice(
-        hass, "TestDevice", "localhost", 502, 1, 5, standard_config_entry
+        hass, "TestDevice", "localhost", MagicMock(), 5, standard_config_entry
     )
     device.installed_components = ComponentClass.HRC2
     device.hac1_active_components = Hac1ComponentClass.AfterHeater
@@ -670,7 +662,7 @@ async def test_after_heater_missing_hrc2_setpoint_returns_none(
 ) -> None:
     """A missing room setpoint should make the HRC2-dependent result unavailable."""
     device = DanthermDevice(
-        hass, "TestDevice", "localhost", 502, 1, 5, standard_config_entry
+        hass, "TestDevice", "localhost", MagicMock(), 5, standard_config_entry
     )
     device.installed_components = ComponentClass.HRC2
     device.hac1_active_components = Hac1ComponentClass.AfterHeater

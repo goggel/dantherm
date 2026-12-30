@@ -78,6 +78,8 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
             hass,
             name,
         )
+        # Entities are added and removed before the first successful poll
+        self.data = {}
         self._attr_name = name
         self.hub = hub
         self._config_entry = config_entry
@@ -201,6 +203,13 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
         if data is None:
             data = self.data
         states = data.get(entity_key)
+        if isinstance(states, dict):
+            return states.get("state", default)
+        return default
+
+    def get_published_entity_state(self, entity_key: str, default: Any = None) -> Any:
+        """Get entity state from the last complete update, ignoring a running one."""
+        states = self.data.get(entity_key)
         if isinstance(states, dict):
             return states.get("state", default)
         return default
@@ -334,7 +343,7 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
 
         data: dict[str, Any] = {}
 
-        async with self._rw_lock:
+        async with self._rw_lock, self.hub.cached_reads():
             _LOGGER.debug("<<< UPDATE BEGIN - %s >>>", ha_now().strftime("%H:%M:%S.%f"))
 
             # Keep time sync check under the same read/write lock as regular polling
@@ -509,7 +518,7 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
                     try:
                         _LOGGER.debug("Backend: writing %s", func.__name__)
                         result = await func(*args, **kwargs)
-                        if fut:
+                        if fut and not fut.done():
                             fut.set_result(result)
                     except asyncio.CancelledError:
                         if fut and not fut.done():
@@ -517,7 +526,7 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
                         raise
                     except Exception as exc:
                         _LOGGER.exception("Backend write failed")
-                        if fut:
+                        if fut and not fut.done():
                             fut.set_exception(exc)
                     await asyncio.sleep(self._write_delay)
             finally:
@@ -558,9 +567,8 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
 
         if (
             not self._entities
-        ):  # disconnect and close modbus connection if no more entities
+        ):  # stop the queues; the shared connection closes on entry unload
             await self.async_shutdown()
-            await self.hub.disconnect_and_close()
 
     def get_entity(self, entity_id: str) -> Entity | None:
         """Get entity by key."""

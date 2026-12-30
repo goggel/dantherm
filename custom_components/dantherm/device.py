@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime
+from datetime import UTC, datetime
 import logging
 from types import MappingProxyType
 from typing import Any
 
+from modbus_connection import ModbusUnit
 from propcache.api import cached_property
 
-from homeassistant.components.cover import CoverEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util.dt import now as ha_now
 
@@ -169,18 +170,12 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         hass: HomeAssistant,
         name: str,
         host: str,
-        port: int,
-        unit_id: int,
+        unit: ModbusUnit,
         scan_interval: int,
         config_entry: ConfigEntry | None,
     ) -> None:
         """Init device."""
-        super().__init__(
-            name,
-            host,
-            port,
-            unit_id,
-        )
+        super().__init__(unit, host)
         # Only initialize adaptive manager if we have a config_entry
         if config_entry is not None:
             DanthermAdaptiveManager.__init__(
@@ -344,9 +339,6 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
 
         if not components_read:
             _LOGGER.warning("Could not read installed components from device")
-            if self._client is not None:
-                self._client.close()
-                self._client = None
             self._attr_available = False
             raise ValueError("Could not read installed components from device")
 
@@ -370,9 +362,6 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
             )
             if hac1_installed_components is None:
                 _LOGGER.warning("Could not read HAC installed components from device")
-                if self._client is not None:
-                    self._client.close()
-                    self._client = None
                 self._attr_available = False
                 raise ValueError("Could not read HAC installed components from device")
             self.hac1_installed_components = hac1_installed_components
@@ -929,8 +918,11 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         return int(dt.timestamp()) + self._get_local_offset_seconds(dt)
 
     def _from_device_timestamp(self, value: int) -> datetime:
-        """Convert Dantherm device timestamp to local datetime."""
-        return as_dt(datetime.fromtimestamp(value))
+        """Convert Dantherm device timestamp to local datetime.
+
+        The device counts local wall clock time as if it were UTC.
+        """
+        return as_dt(datetime.fromtimestamp(value, UTC).replace(tzinfo=None))
 
     async def async_get_current_datetime(self) -> datetime | None:
         """Get current date and time."""
@@ -1468,9 +1460,6 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         result = await self._read_holding_uint32(MODBUS_REGISTER_FIREPLACE_PRESENT)
         _LOGGER.debug("Fireplace preset = %s", result)
         if result is None:
-            if self._client is not None:
-                self._client.close()
-                self._client = None
             self._attr_available = False
             raise ValueError("Could not read fireplace capability from device")
         self._fireplace_present = bool(result)
@@ -1585,7 +1574,7 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         """Get bypass minimum temperature."""
 
         result = await self._read_holding_float32(MODBUS_REGISTER_BYPASS_MIN_TEMP, 1)
-        _LOGGER.debug("Bypass minimum temperature = %.1f", result)
+        _LOGGER.debug("Bypass minimum temperature = %s", result)
         return result
 
     async def async_get_bypass_maximum_temperature(self) -> float | None:
@@ -1595,7 +1584,7 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
             MODBUS_REGISTER_BYPASS_MAX_TEMP, 1
         )
         _LOGGER.debug(
-            "Bypass maximum temperature = %.1f", self._bypass_maximum_temperature
+            "Bypass maximum temperature = %s", self._bypass_maximum_temperature
         )
         return self._bypass_maximum_temperature
 
@@ -1612,7 +1601,7 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         result = await self._read_holding_float32(
             MODBUS_REGISTER_BYPASS_MIN_TEMP_SUMMER, 1
         )
-        _LOGGER.debug("Bypass minimum temperature (summer) = %.1f", result)
+        _LOGGER.debug("Bypass minimum temperature (summer) = %s", result)
         return result
 
     async def async_get_bypass_maximum_temperature_summer(self) -> float | None:
@@ -1621,7 +1610,7 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         result = await self._read_holding_float32(
             MODBUS_REGISTER_BYPASS_MAX_TEMP_SUMMER, 1
         )
-        _LOGGER.debug("Bypass maximum temperature (summer) = %.1f", result)
+        _LOGGER.debug("Bypass maximum temperature (summer) = %s", result)
         return result
 
     async def set_filter_reset(self, value: int | None = None) -> None:
@@ -1678,7 +1667,7 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
 
             # Update selection if provided
             if current_mode == CurrentUnitMode.Manual and selection is not None:
-                await self.set_fan_level(selection)
+                await self._write_fan_level(selection)
 
         # Map operation to mode, active_mode, and selection
         unit_mode_map = {
@@ -1751,9 +1740,22 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         await apply_active_unit_mode(*um_tuple)
 
     async def set_fan_level(self, value: int) -> None:
-        """Set fan level."""
+        """Set fan level, switching to manual operation if needed.
 
-        # Write the level to the fan level register
+        The unit only accepts a fan level in manual mode.
+        """
+
+        active_mode = await self.async_get_active_unit_mode()
+        if (
+            active_mode is not None
+            and active_mode & ActiveUnitMode.Manual == ActiveUnitMode.Manual
+        ):
+            await self._write_fan_level(value)
+        else:
+            await self.set_operation_selection(f"level_{int(value)}")
+
+    async def _write_fan_level(self, value: int) -> None:
+        """Write the level to the fan level register."""
         await self._write_holding_uint32(MODBUS_REGISTER_FAN_LEVEL, value)
 
     async def set_ventilation(self, value: dict[int, str]) -> None:
@@ -1763,8 +1765,10 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         if operation is not None:
             await self.set_operation_selection(operation)
 
+        # Any other preset controls the fan level itself, and setting one would
+        # switch the unit back to manual operation.
         fan_level = value.get("fan_level")
-        if fan_level is not None:
+        if fan_level is not None and operation in (None, STATE_MANUAL):
             await self.set_fan_level(fan_level)
 
     async def set_week_program_selection(self, value: int) -> None:
@@ -1779,29 +1783,31 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         # Write the lifetime to filter lifetime register
         await self._write_holding_uint32(MODBUS_REGISTER_FILTER_LIFETIME, value)
 
-    async def set_bypass_damper(
-        self, feature: CoverEntityFeature | None = None
-    ) -> None:
-        """Set bypass damper."""
+    async def set_bypass_damper(self, state: int | None = None) -> None:
+        """Move the bypass damper, given the opening or closing state."""
 
         async def toggle_bypass_damper() -> None:
             """Toggle the bypass damper state."""
+            if self._active_unit_mode is None:
+                raise HomeAssistantError(
+                    "Cannot move the bypass damper: active unit mode is unknown"
+                )
             if (
-                self.get_active_unit_mode & ActiveUnitMode.ManualBypass
+                self._active_unit_mode & ActiveUnitMode.ManualBypass
                 == ActiveUnitMode.ManualBypass
             ):
                 await self.set_active_unit_mode(ActiveUnitMode.DeselectManualBypass)
             else:
                 await self.set_active_unit_mode(ActiveUnitMode.SelectManualBypass)
 
-        if feature is CoverEntityFeature.OPEN:
+        if state == BypassDamperState.Opening:
             if self._bypass_damper not in (
                 BypassDamperState.InProgress,
                 BypassDamperState.Opened,
                 BypassDamperState.Opening,
             ):
                 await toggle_bypass_damper()
-        elif feature is CoverEntityFeature.CLOSE:
+        elif state == BypassDamperState.Closing:
             if self._bypass_damper not in (
                 BypassDamperState.InProgress,
                 BypassDamperState.Closed,
@@ -1987,6 +1993,29 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         filtered_result = self._filter_sensor("humidity", float(result))
         return int(filtered_result)
 
+    def _get_level_with_hysteresis(
+        self,
+        entity: str,
+        value: float,
+        thresholds: tuple[int, ...],
+        hysteresis: int,
+    ) -> int:
+        """Return the level for a value, starting from the last published level."""
+        previous = (
+            self.coordinator.get_published_entity_state(entity)
+            if self.coordinator is not None
+            else None
+        )
+        if previous is None:
+            return sum(value > threshold for threshold in thresholds)
+
+        level = int(previous)
+        while level < len(thresholds) and value > thresholds[level] + hysteresis:
+            level += 1
+        while level > 0 and value <= thresholds[level - 1] - hysteresis:
+            level -= 1
+        return level
+
     async def async_get_humidity_level(self) -> str | None:
         """Get humidity level with hysteresis."""
 
@@ -1996,35 +2025,9 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
             _LOGGER.debug("Humidity Level is not available")
             return None
 
-        previous = self._get_cached_entity_state(ATTR_HUMIDITY_LEVEL, None)
-
-        if previous == 0 and humidity > 32:
-            level = 1
-        elif previous == 1:
-            if humidity <= 28:
-                level = 0
-            elif humidity > 42:
-                level = 2
-            else:
-                level = 1
-        elif previous == 2:
-            if humidity <= 38:
-                level = 1
-            elif humidity > 62:
-                level = 3
-            else:
-                level = 2
-        elif previous == 3 and humidity <= 58:
-            level = 2
-        else:  # noqa: PLR5501
-            if humidity <= 30:
-                level = 0
-            elif humidity <= 40:
-                level = 1
-            elif humidity <= 60:
-                level = 2
-            else:
-                level = 3
+        level = self._get_level_with_hysteresis(
+            ATTR_HUMIDITY_LEVEL, humidity, thresholds=(30, 40, 60), hysteresis=2
+        )
 
         _LOGGER.debug("Humidity Level = %s", level)
         return str(level)
@@ -2064,35 +2067,12 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
             _LOGGER.debug("Air Quality Level is not available")
             return None
 
-        previous = self._get_cached_entity_state(ATTR_AIR_QUALITY_LEVEL, None)
-
-        if previous == 0 and air_quality > 650:
-            level = 1
-        elif previous == 1:
-            if air_quality <= 550:
-                level = 0
-            elif air_quality > 1050:
-                level = 2
-            else:
-                level = 1
-        elif previous == 2:
-            if air_quality <= 950:
-                level = 1
-            elif air_quality > 1450:
-                level = 3
-            else:
-                level = 2
-        elif previous == 3 and air_quality <= 1350:
-            level = 2
-        else:  # noqa: PLR5501
-            if air_quality <= 600:
-                level = 0
-            elif air_quality <= 1000:
-                level = 1
-            elif air_quality <= 1400:
-                level = 2
-            else:
-                level = 3
+        level = self._get_level_with_hysteresis(
+            ATTR_AIR_QUALITY_LEVEL,
+            air_quality,
+            thresholds=(600, 1000, 1400),
+            hysteresis=50,
+        )
 
         _LOGGER.debug("Air Quality Level = %s", level)
         return str(level)
@@ -2130,7 +2110,7 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         result = await self._read_holding_float32(
             MODBUS_REGISTER_EXHAUST_TEMP, precision=1
         )
-        _LOGGER.debug("Exhaust temperature = %.1f", result)
+        _LOGGER.debug("Exhaust temperature = %s", result)
         if not self._sensor_filtering or result is None:
             return result
         return self._filter_sensor("exhaust", result)
@@ -2141,7 +2121,7 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         result = await self._read_holding_float32(
             MODBUS_REGISTER_EXTRACT_TEMP, precision=1
         )
-        _LOGGER.debug("Extract temperature = %.1f", result)
+        _LOGGER.debug("Extract temperature = %s", result)
         if not self._sensor_filtering or result is None:
             return result
         return self._filter_sensor("extract", result)
@@ -2152,7 +2132,7 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         result = await self._read_holding_float32(
             MODBUS_REGISTER_SUPPLY_TEMP, precision=1
         )
-        _LOGGER.debug("Supply temperature = %.1f", result)
+        _LOGGER.debug("Supply temperature = %s", result)
         if not self._sensor_filtering or result is None:
             return result
         return self._filter_sensor("supply", result)
@@ -2163,7 +2143,7 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         result = await self._read_holding_float32(
             MODBUS_REGISTER_OUTDOOR_TEMP, precision=1
         )
-        _LOGGER.debug("Outdoor temperature = %.1f", result)
+        _LOGGER.debug("Outdoor temperature = %s", result)
         if not self._sensor_filtering or result is None:
             return result
         return self._filter_sensor("outdoor", result)
@@ -2174,7 +2154,7 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
         result = await self._read_holding_float32(
             MODBUS_REGISTER_ROOM_TEMP, precision=1
         )
-        _LOGGER.debug("Room temperature = %.1f", result)
+        _LOGGER.debug("Room temperature = %s", result)
         if not self._sensor_filtering or result is None:
             return result
         return self._filter_sensor("room", result)

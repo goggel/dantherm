@@ -6,8 +6,8 @@ from typing import Any, Final
 import homeassistant.helpers.config_validation as cv
 import homeassistant.helpers.device_registry as dr
 import homeassistant.helpers.entity_registry as er
-import pymodbus
 import voluptuous as vol
+from homeassistant.components.modbus import async_get_temporary_unit, async_get_unit
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_HOST,
@@ -21,8 +21,7 @@ from homeassistant.const import (
 from homeassistant.core import CoreState, Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.translation import async_get_translations
-from packaging import version
+from modbus_connection import ModbusTcpParams
 
 from .const import DEFAULT_NAME, DEFAULT_SCAN_INTERVAL, DOMAIN
 from .device import DanthermDevice
@@ -36,7 +35,6 @@ from .device_map import (
     CONF_ECO_MODE_TRIGGER,
     CONF_ENABLE_SENSOR_FILTERING,
     CONF_HOME_MODE_TRIGGER,
-    REQUIRED_PYMODBUS_VERSION,
 )
 from .discovery import async_discover
 from .helpers import get_primary_entry_id, is_primary_entry
@@ -323,26 +321,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Dantherm from a config entry."""
 
     _LOGGER.debug(
-        "🏁 SETUP DEBUG: entry title = %s, entry id = %s, entry version = %s, HA version = %s, PyModbus version = %s",
+        "🏁 SETUP DEBUG: entry title = %s, entry id = %s, entry version = %s, HA version = %s",
         entry.title,
         entry.entry_id,
         entry.version,
         __version__,
-        pymodbus.__version__,
     )
-
-    if version.parse(pymodbus.__version__) < version.parse(REQUIRED_PYMODBUS_VERSION):
-        translations = await async_get_translations(
-            hass, hass.config.language, "dantherm"
-        )
-        message_template = translations.get("exceptions.pymodbus_version")
-
-        if not message_template:
-            message_template = "This integration requires pymodbus version %s or newer, but %s is installed"
-
-        raise RuntimeError(
-            message_template % (REQUIRED_PYMODBUS_VERSION, pymodbus.__version__)
-        )
 
     options = dict(entry.options)
     if not options:
@@ -381,8 +365,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     _LOGGER.debug("Setup %s.%s", DOMAIN, name)
 
+    def create_device(address: str) -> DanthermDevice:
+        """Create the device on the shared connection to an address."""
+        unit = async_get_unit(hass, entry, ModbusTcpParams(host=address, port=port), 1)
+        return DanthermDevice(hass, name, address, unit, scan_interval, entry)
+
     # Try to connect to the device at the configured address
-    device = DanthermDevice(hass, name, host, port, 1, scan_interval, entry)
+    device = create_device(host)
     try:
         coordinator = await device.async_init_and_connect()
         if coordinator is None:
@@ -410,55 +399,40 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
                 _LOGGER.debug("Serial from device registry: %s", expected_serial)
 
-                test_device = DanthermDevice(
-                    hass, name, ip, port, 1, scan_interval, entry
-                )
-                candidate_coordinator = None
-                selected_device = False
-
                 try:
-                    candidate_coordinator = await test_device.async_init_and_connect()
-                    if candidate_coordinator is None:
-                        _LOGGER.warning(
-                            "Failed to create coordinator for device at %s", ip
+                    async with async_get_temporary_unit(
+                        hass, ModbusTcpParams(host=ip, port=port), 1
+                    ) as test_unit:
+                        test_device = DanthermDevice(
+                            hass, name, ip, test_unit, scan_interval, None
                         )
-                        continue
-
-                    # Match serial number read from the test device with the expected
-                    # serial number from config entry
-                    serial = test_device.get_device_serial_number
-                    if str(serial) == expected_serial:
-                        _LOGGER.info("Found device at new IP %s", ip)
-                        # Update config entry with new IP
-                        new_data = dict(entry.data)
-                        new_data[CONF_HOST] = ip
-                        hass.config_entries.async_update_entry(entry, data=new_data)
-                        device = test_device
-                        coordinator = candidate_coordinator
-                        found = True
-                        selected_device = True
-
-                        # Send a notification about the rediscovery
-                        if not options.get(CONF_DISABLE_NOTIFICATIONS, False):
-                            await async_create_exception_notification(
-                                hass,
-                                name,
-                                "rediscovery",
-                                domain=DOMAIN.capitalize(),
-                                serial_number=str(serial),
-                                ip_address=ip,
-                            )
-                        break
+                        await test_device.async_init_and_connect()
+                        serial = test_device.get_device_serial_number
                 except Exception:  # noqa: BLE001
                     continue
-                finally:
-                    if not selected_device:
-                        cleanup_coordinator = (
-                            candidate_coordinator or test_device.coordinator
-                        )
-                        if cleanup_coordinator is not None:
-                            await cleanup_coordinator.async_shutdown()
-                        await test_device.disconnect_and_close()
+                if str(serial) != expected_serial:
+                    continue
+
+                _LOGGER.info("Found device at new IP %s", ip)
+                hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, CONF_HOST: ip}
+                )
+                if not options.get(CONF_DISABLE_NOTIFICATIONS, False):
+                    await async_create_exception_notification(
+                        hass,
+                        name,
+                        "rediscovery",
+                        domain=DOMAIN.capitalize(),
+                        serial_number=str(serial),
+                        ip_address=ip,
+                    )
+                device = create_device(ip)
+                try:
+                    coordinator = await device.async_init_and_connect()
+                except ValueError as err:
+                    raise ConfigEntryNotReady(f"Timeout while connecting {ip}") from err
+                found = True
+                break
             if not found:
                 raise ConfigEntryNotReady("Device not found on network") from ex
         else:
@@ -485,11 +459,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     try:
         await device.async_start()
-    except Exception:
-        _LOGGER.exception("Failed to start device")
+    except Exception as err:
+        # Home Assistant retries the setup only if the platforms are unloaded again
+        await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
         await coordinator.async_shutdown()
-        await device.disconnect_and_close()
         hass.data[DOMAIN].pop(entry.entry_id, None)
+        if isinstance(err, ConfigEntryNotReady):
+            raise
+        _LOGGER.exception("Failed to start device")
         return False
 
     async def _init_after_start(event: Event | None = None) -> None:

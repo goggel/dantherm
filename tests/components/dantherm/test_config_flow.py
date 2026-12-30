@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import shutil
-from unittest.mock import AsyncMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -129,8 +129,7 @@ async def test_user_flow_success(
         hass=hass,
         name="Test Device",
         host="test_host",
-        port=502,
-        unit_id=1,
+        unit=MagicMock(),
         scan_interval=30,
         config_entry=None,
     )
@@ -166,8 +165,7 @@ async def test_user_flow_cannot_connect(
         hass=hass,
         name="Test Device",
         host="bad_host",
-        port=502,
-        unit_id=1,
+        unit=MagicMock(),
         scan_interval=30,
         config_entry=None,
     )
@@ -563,7 +561,6 @@ async def test_user_flow_discovery_selects_new_device(hass: HomeAssistant) -> No
 
         dummy_device = mock_device.return_value
         dummy_device.async_init_and_connect = AsyncMock(return_value=True)
-        dummy_device.disconnect_and_close = AsyncMock(return_value=None)
         type(dummy_device).get_device_serial_number = PropertyMock(return_value=123456)
 
         result = await hass.config_entries.flow.async_init(

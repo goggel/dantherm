@@ -1,6 +1,6 @@
 """Test the Dantherm modbus functionality."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 from custom_components.dantherm.modbus import (
     MODBUS_REGISTER_ALARM,
@@ -8,237 +8,130 @@ from custom_components.dantherm.modbus import (
     MODBUS_REGISTER_FILTER_REMAIN,
     MODBUS_REGISTER_OUTDOOR_TEMP,
     MODBUS_REGISTER_SERIAL_NUMBER,
+    MODBUS_REGISTER_SYSTEM_ID,
     DanthermModbus,
 )
+from modbus_connection import ModbusError
+from modbus_connection.mock import MockModbusConnection, MockModbusUnit, WriteEvent
 import pytest
 
+from homeassistant.exceptions import HomeAssistantError
 
-class TestDanthermModbus:
-    """Test the DanthermModbus class."""
 
-    async def test_specific_register_addresses(self):
-        """Test that specific register addresses are correctly defined."""
-        # Test that registers have expected values (these are from the actual implementation)
-        assert MODBUS_REGISTER_ALARM == 516
-        assert MODBUS_REGISTER_FAN_LEVEL == 324
-        assert MODBUS_REGISTER_FILTER_REMAIN == 554
-        assert MODBUS_REGISTER_OUTDOOR_TEMP == 132
-        assert MODBUS_REGISTER_SERIAL_NUMBER == 4
+@pytest.fixture
+def unit() -> MockModbusUnit:
+    """Return a unit on an in-memory connection."""
+    return MockModbusConnection().for_unit(1)
 
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_initialization_parameters(self, mock_tcp_client):
-        """Test DanthermModbus initialization with correct parameters."""
-        mock_client = AsyncMock()
-        mock_tcp_client.return_value = mock_client
 
-        modbus = DanthermModbus("test_device", "192.168.1.100", 502, 1)
+@pytest.fixture
+def writes(unit: MockModbusUnit) -> list[WriteEvent]:
+    """Record the writes a unit accepts."""
+    events: list[WriteEvent] = []
+    unit.on_write(events.append)
+    return events
 
-        assert modbus._host == "192.168.1.100"
-        assert modbus._port == 502
-        assert modbus._unit_id == 1
-        assert modbus._attr_available is False
-        assert modbus._read_errors == 0
 
-        # Verify client was created with correct parameters
-        mock_tcp_client.assert_called_once_with(
-            host="192.168.1.100", port=502, name="test_device", timeout=10
-        )
+@pytest.fixture
+def modbus(unit: MockModbusUnit) -> DanthermModbus:
+    """Return the Modbus layer without retry delays."""
+    with patch("custom_components.dantherm.modbus.asyncio.sleep"):
+        yield DanthermModbus(unit, "192.168.1.100")
 
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_ensure_connected_success(self, mock_tcp_client):
-        """Test successful connection establishment."""
-        mock_client = AsyncMock()
-        mock_client.connected = True
-        mock_tcp_client.return_value = mock_client
 
-        modbus = DanthermModbus("test", "192.168.1.100", 502, 1)
-        result = await modbus.ensure_connected()
+async def test_specific_register_addresses() -> None:
+    """Test that specific register addresses are correctly defined."""
+    assert MODBUS_REGISTER_ALARM == 516
+    assert MODBUS_REGISTER_FAN_LEVEL == 324
+    assert MODBUS_REGISTER_FILTER_REMAIN == 554
+    assert MODBUS_REGISTER_OUTDOOR_TEMP == 132
+    assert MODBUS_REGISTER_SERIAL_NUMBER == 4
 
-        assert result is True
-        assert modbus._attr_available is True
 
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_ensure_connected_failure(self, mock_tcp_client):
-        """Test connection failure."""
-        mock_client = AsyncMock()
-        mock_client.connected = False
-        mock_client.connect.return_value = False
-        mock_tcp_client.return_value = mock_client
+async def test_connect_and_verify(modbus: DanthermModbus, unit: MockModbusUnit) -> None:
+    """Test that an answering unit is verified and marked available."""
+    unit.holding.update(
+        {MODBUS_REGISTER_SYSTEM_ID: 1, MODBUS_REGISTER_SYSTEM_ID + 1: 0}
+    )
 
-        modbus = DanthermModbus("test", "192.168.1.100", 502, 1)
-        result = await modbus.ensure_connected()
+    await modbus.connect_and_verify()
 
-        assert result is False
-        assert modbus._attr_available is False
+    assert modbus._attr_available is True
 
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_read_holding_registers_unavailable(self, mock_tcp_client):
-        """Test reading when client is unavailable."""
-        mock_client = AsyncMock()
-        mock_tcp_client.return_value = mock_client
 
-        modbus = DanthermModbus("test", "192.168.1.100", 502, 1)
+async def test_connect_and_verify_failure(
+    modbus: DanthermModbus, unit: MockModbusUnit
+) -> None:
+    """Test that a silent unit fails the verification after retrying."""
+    unit.fail_requests(ModbusError("no answer"))
 
-        with patch.object(modbus, "ensure_connected", return_value=False):
-            result = await modbus.read_holding_registers(
-                address=MODBUS_REGISTER_FAN_LEVEL
-            )
+    with pytest.raises(ValueError, match="failed to respond"):
+        await modbus.connect_and_verify()
 
-            assert result is None
+    assert modbus._attr_available is False
+    assert len(unit.read_events) == 3
 
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_read_holding_registers_single_register(self, mock_tcp_client):
-        """Test reading a single register."""
-        mock_client = AsyncMock()
-        mock_tcp_client.return_value = mock_client
 
-        modbus = DanthermModbus("test", "192.168.1.100", 502, 1)
+async def test_reads_decode_low_word_first(
+    modbus: DanthermModbus, unit: MockModbusUnit
+) -> None:
+    """Test decoding of 16, 32, 64 bit and float values."""
+    unit.holding.update({324: 3, 325: 0, 4: 0x8CF9, 5: 0xFDAE, 6: 0x01BC, 7: 0})
+    unit.holding.update({132: 0x0000, 133: 0x41AC})
 
-        with (
-            patch.object(modbus, "ensure_connected", return_value=True),
-            patch.object(modbus, "_read_holding_uint16", return_value=42),
-        ):
-            result = await modbus.read_holding_registers(
-                address=MODBUS_REGISTER_FAN_LEVEL, count=1
-            )
+    assert await modbus.read_holding_registers(address=324) == 3
+    assert await modbus.read_holding_registers(address=324, scale=2) == 6
+    assert await modbus._read_holding_uint64(4) == 0x01BCFDAE8CF9
+    assert await modbus._read_holding_float32(132, 1) == 21.5
 
-            assert result == 42
 
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_read_holding_registers_with_scale(self, mock_tcp_client):
-        """Test reading with scale factor."""
-        mock_client = AsyncMock()
-        mock_tcp_client.return_value = mock_client
+async def test_read_failure_returns_none(
+    modbus: DanthermModbus, unit: MockModbusUnit
+) -> None:
+    """Test that a failing register does not raise."""
+    unit.fail_read(324, ModbusError("rejected"))
 
-        modbus = DanthermModbus("test", "192.168.1.100", 502, 1)
+    assert await modbus.read_holding_registers(address=324) is None
 
-        with (
-            patch.object(modbus, "ensure_connected", return_value=True),
-            patch.object(modbus, "_read_holding_uint16", return_value=10),
-        ):
-            result = await modbus.read_holding_registers(
-                address=MODBUS_REGISTER_FAN_LEVEL, count=1, scale=2
-            )
 
-            assert result == 20  # 10 * 2
+async def test_cached_reads(modbus: DanthermModbus, unit: MockModbusUnit) -> None:
+    """Test that a register is requested once while the cache is active."""
+    unit.holding.update({324: 3, 325: 0})
 
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_read_uint32_registers(self, mock_tcp_client):
-        """Test reading uint32 registers (count=2)."""
-        mock_client = AsyncMock()
-        mock_tcp_client.return_value = mock_client
+    async with modbus.cached_reads():
+        assert await modbus._read_holding_uint32(324) == 3
+        unit.holding[324] = 4
+        assert await modbus._read_holding_uint32(324) == 3
+        assert len(unit.read_events) == 1
 
-        modbus = DanthermModbus("test", "192.168.1.100", 502, 1)
+    assert await modbus._read_holding_uint32(324) == 4
 
-        with (
-            patch.object(modbus, "ensure_connected", return_value=True),
-            patch.object(modbus, "_read_holding_uint32", return_value=12345),
-        ):
-            result = await modbus.read_holding_registers(
-                address=MODBUS_REGISTER_SERIAL_NUMBER, count=2
-            )
 
-            assert result == 12345
+async def test_write_uses_one_request(
+    modbus: DanthermModbus, writes: list[WriteEvent]
+) -> None:
+    """Test that both halves of a value are written together, low word first."""
+    await modbus._write_holding_uint32(110, 0x6B35155F)
+    await modbus._write_holding_float32(446, 21.5)
 
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_write_holding_registers_success(self, mock_tcp_client):
-        """Test successful writing to holding registers."""
-        mock_client = AsyncMock()
-        mock_tcp_client.return_value = mock_client
+    assert [(event.address, event.values) for event in writes] == [
+        (110, [0x155F, 0x6B35]),
+        (446, [0x0000, 0x41AC]),
+    ]
 
-        modbus = DanthermModbus("test", "192.168.1.100", 502, 1)
 
-        # Mock coordinator to simulate successful enqueue
-        mock_coordinator = AsyncMock()
-        mock_coordinator.enqueue_backend = AsyncMock()
-        modbus.coordinator = mock_coordinator
+async def test_write_scale(modbus: DanthermModbus, writes: list[WriteEvent]) -> None:
+    """Test writing a raw register with a scale factor."""
+    await modbus.write_holding_registers(address=324, value=5, scale=2)
 
-        with (
-            patch.object(modbus, "ensure_connected", return_value=True),
-            patch.object(
-                modbus, "_DanthermModbus__write_holding_registers"
-            ) as mock_write,
-        ):
-            result = await modbus.write_holding_registers(
-                address=MODBUS_REGISTER_FAN_LEVEL, value=3
-            )
+    assert [(event.address, event.values) for event in writes] == [(324, [10])]
 
-            # The method doesn't return a value but should not raise an error
-            assert result is None
-            # Verify the direct write was called since coordinator is None
-            mock_write.assert_called_once_with(324, [3])
 
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_write_holding_registers_with_scale(self, mock_tcp_client):
-        """Test writing with scale factor."""
-        mock_client = AsyncMock()
-        mock_tcp_client.return_value = mock_client
+async def test_rejected_write_raises(
+    modbus: DanthermModbus, unit: MockModbusUnit
+) -> None:
+    """Test that a rejected write reaches the caller."""
+    unit.fail_write(324, ModbusError("illegal value"))
 
-        modbus = DanthermModbus("test", "192.168.1.100", 502, 1)
-
-        # Mock coordinator to simulate successful enqueue
-        mock_coordinator = AsyncMock()
-        mock_coordinator.enqueue_backend = AsyncMock()
-        modbus.coordinator = mock_coordinator
-
-        with (
-            patch.object(modbus, "ensure_connected", return_value=True),
-            patch.object(
-                modbus, "_DanthermModbus__write_holding_registers"
-            ) as mock_write,
-        ):
-            result = await modbus.write_holding_registers(
-                address=MODBUS_REGISTER_FAN_LEVEL, value=5, scale=2
-            )
-
-            # Verify the method was called (scaling is handled internally)
-            assert result is None
-            # Verify the direct write was called with scaled value: 5 * 2 = 10
-            mock_write.assert_called_once_with(324, [10])
-
-    @patch("asyncio.sleep")  # Mock sleep to speed up test
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_disconnect_and_close(self, mock_tcp_client, mock_sleep):
-        """Test disconnection and closing."""
-        mock_client = AsyncMock()
-        mock_client.close = MagicMock()
-        mock_tcp_client.return_value = mock_client
-
-        modbus = DanthermModbus("test", "192.168.1.100", 502, 1)
-        modbus._attr_available = True
-
-        await modbus.disconnect_and_close()
-
-        assert modbus._attr_available is False
-        assert modbus._read_errors == 0
-        assert modbus._client is None
-        mock_client.close.assert_called_once()
-        mock_sleep.assert_called_once_with(5)
-
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_connect_and_verify_success(self, mock_tcp_client):
-        """Test successful connection and verification."""
-        mock_client = AsyncMock()
-        mock_client.connect.return_value = True
-        mock_tcp_client.return_value = mock_client
-
-        modbus = DanthermModbus("test", "192.168.1.100", 502, 1)
-
-        with patch.object(modbus, "_read_holding_uint32", return_value=12345):
-            result = await modbus.connect_and_verify()
-
-            assert result is True
-            assert modbus._attr_available is True
-            mock_client.connect.assert_called_once()
-
-    @patch("homeassistant.components.modbus.modbus.AsyncModbusTcpClient")
-    async def test_connect_and_verify_connection_failure(self, mock_tcp_client):
-        """Test connection failure during verification."""
-        mock_client = AsyncMock()
-        mock_client.connect.return_value = False
-        mock_tcp_client.return_value = mock_client
-
-        modbus = DanthermModbus("test", "192.168.1.100", 502, 1)
-
-        with pytest.raises(ValueError, match="Modbus setup failed"):
-            await modbus.connect_and_verify()
+    with pytest.raises(HomeAssistantError, match="Writing register 324 failed"):
+        await modbus._write_holding_uint32(324, 3)

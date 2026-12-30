@@ -5,11 +5,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.modbus import modbus
-from pymodbus import ModbusException
+from homeassistant.exceptions import HomeAssistantError
+from modbus_connection import ModbusError, ModbusUnit
+from modbus_connection.decode import (
+    decode_float32,
+    decode_int32,
+    decode_uint32,
+    decode_uint64,
+)
+from modbus_connection.encode import encode_float32, encode_uint32
 
 if TYPE_CHECKING:
     from .device_map import DanthermEntityDescription
@@ -106,22 +115,14 @@ _LOGGER = logging.getLogger(__name__)
 class DanthermModbus:
     """Dantherm Modbus."""
 
-    def __init__(
-        self,
-        name: str,
-        host: str,
-        port: int,
-        unit_id: int,
-    ) -> None:
-        """Initialize Modbus client."""
+    def __init__(self, unit: ModbusUnit, host: str) -> None:
+        """Initialize with a unit on Home Assistant's shared connection."""
+        self._unit = unit
         self._host = host
-        self._port = port
-        self._unit_id = int(unit_id)
-        self._client: modbus.AsyncModbusTcpClient | None = modbus.AsyncModbusTcpClient(
-            host=self._host, port=self._port, name=name, timeout=10
-        )
         self._attr_available = False
         self._read_errors = 0
+        # Results by address and count while a poll is running
+        self._read_cache: dict[tuple[int, int], list[int] | None] | None = None
         # coordinator will be set by subclass
 
     @property
@@ -135,58 +136,11 @@ class DanthermModbus:
         """Set coordinator - for testing purposes."""
         # This setter is mainly for test mocking
 
-    async def ensure_connected(self) -> bool:
-        """Ensure Modbus client is connected."""
-        if self._client is None:
-            self._client = modbus.AsyncModbusTcpClient(
-                host=self._host, port=self._port, name="dantherm-reconnect", timeout=10
-            )
-        if not self._client.connected:
-            _LOGGER.debug("Modbus client not connected, attempting reconnect")
-            if not await self._client.connect():
-                self._attr_available = False
-                _LOGGER.warning("Modbus client reconnect failed")
-                return False
+    async def connect_and_verify(self) -> None:
+        """Verify that the unit answers."""
+        if await self._read_holding_uint32(MODBUS_REGISTER_SYSTEM_ID) is None:
+            raise ValueError("Modbus unit failed to respond")
         self._attr_available = True
-        return True
-
-    async def connect_and_verify(self) -> bool:
-        """Connect to Modbus and verify connection with retries."""
-
-        _LOGGER.debug("Attempting Modbus connection for %s", self._host)
-        if self._client is None:
-            return False
-        if not await self._client.connect():
-            _LOGGER.error("Modbus setup was unsuccessful for %s", self._host)
-            raise ValueError("Modbus setup failed")
-
-        _LOGGER.debug("Modbus connection established, verifying connection")
-        for _ in range(5):
-            result = await self._read_holding_uint32(MODBUS_REGISTER_SYSTEM_ID)
-            if result is not None:
-                _LOGGER.debug("Modbus client is connected!")
-                self._attr_available = True
-                return True
-            await asyncio.sleep(1)
-
-        _LOGGER.error("Modbus client failed to respond for %s", self._host)
-        self._client.close()
-        raise ValueError("Modbus client failed to respond")
-
-    async def disconnect_and_close(self) -> None:
-        """Disconnect from Modbus and close connection."""
-
-        if self._client is None:
-            _LOGGER.debug("Modbus client is already closed")
-            return
-        _LOGGER.debug("Disconnecting from Modbus client")
-        self._attr_available = False
-        self._read_errors = 0
-        self._client.close()
-        self._client = None
-        _LOGGER.debug("Modbus client closed")
-        # Wait for the client to close
-        await asyncio.sleep(5)
 
     async def read_holding_registers(
         self,
@@ -197,10 +151,6 @@ class DanthermModbus:
         scale: int = 1,
     ) -> int | float | str | list[bool] | list[int] | list[float] | None:
         """Read modbus holding registers."""
-        if not await self.ensure_connected():
-            _LOGGER.debug("Cannot read, Modbus client unavailable")
-            return None
-
         result: int | float | str | list[bool] | list[int] | list[float] | None = None
         if description:
             if address is None:
@@ -255,9 +205,6 @@ class DanthermModbus:
                         # Note: coordinator queue handling is done internally in _write_holding_float32
                         await self._write_holding_float32(address, value)
         else:
-            if self._client is None:
-                _LOGGER.error("Cannot write, Modbus client is None")
-                return
             if address is not None:
                 if self.coordinator is not None:
                     await self.coordinator.enqueue_backend(
@@ -286,88 +233,88 @@ class DanthermModbus:
         _LOGGER.debug("Device A/B switch position = %s", result.name)
         return result
 
+    @asynccontextmanager
+    async def cached_reads(self) -> AsyncIterator[None]:
+        """Read every register at most once while the context is active.
+
+        The caller must hold off writes meanwhile, as the coordinator does.
+        """
+        self._read_cache = {}
+        try:
+            yield
+        finally:
+            self._read_cache = None
+
+    async def __read_holding_registers(
+        self, address: int, count: int
+    ) -> list[int] | None:
+        """Read holding registers, reusing a result from the current poll."""
+        cache = self._read_cache
+        if cache is None:
+            return await self.__read_holding_registers_with_retry(address, count)
+        if (address, count) not in cache:
+            cache[address, count] = await self.__read_holding_registers_with_retry(
+                address, count
+            )
+        return cache[address, count]
+
     async def __read_holding_registers_with_retry(
         self, address: int, count: int, retries: int = 3, initial_delay: float = 0.5
     ) -> list[int] | None:
         """Read holding registers with retry using exponential backoff."""
         delay = initial_delay
-        for _ in range(retries):
-            result = await self.__read_holding_registers(address, count)
-            if result is not None:
-                return result
-            if self._attr_available is False:
-                return None
-            await asyncio.sleep(delay)
-            delay *= 2
-        _LOGGER.error("Failed to read holding registers for address %s", address)
-        return None
-
-    async def __read_holding_registers(
-        self, address: int, count: int
-    ) -> list[int] | None:
-        """Read holding registers."""
-        if not await self.ensure_connected():
-            return None
-        try:
-            if self._client is None:
-                return None
-            response = await self._client.read_holding_registers(address, count=count)
-            if not response.isError():
+        for attempt in range(retries):
+            try:
+                result = await self._unit.read_holding_registers(address, count)
+            except ModbusError as err:
+                _LOGGER.debug("Reading register %s failed: %s", address, err)
+                self._read_errors += 1
+            else:
                 self._read_errors = 0
-                return response.registers
-            _LOGGER.error("Read holding registers failed: %s", response)
-        except ModbusException as err:
-            _LOGGER.error("Read holding registers failed: %s", err)
-        self._read_errors += 1
+                self._attr_available = True
+                return result
+            if attempt < retries - 1:
+                await asyncio.sleep(delay)
+                delay *= 2
+        _LOGGER.error("Failed to read holding registers for address %s", address)
         return None
 
     async def __write_holding_registers(self, address: int, values: list[int]) -> None:
         """Write holding registers."""
-        if not await self.ensure_connected():
-            _LOGGER.debug("Modbus client is not available, cannot write")
-            return
         try:
-            if self._client is None:
-                _LOGGER.error("Modbus client is None, cannot write")
-                return
-            await self._client.write_registers(address, values)
-            _LOGGER.debug("Written %s to register address %d", values, address)
-        except ModbusException as err:
-            _LOGGER.warning("Write holding registers failed: %s", err)
-            self._attr_available = False
+            await self._unit.write_registers(address, values)
+        except ModbusError as err:
+            raise HomeAssistantError(
+                f"Writing register {address} failed: {err}"
+            ) from err
+        _LOGGER.debug("Written %s to register address %d", values, address)
 
     async def _read_holding_uint16(self, address: int) -> int | None:
         result = await self._read_holding_uint32(address)
         return result & 0xFFFF if result is not None else None
 
     async def _read_holding_int32(self, address: int) -> int | None:
-        result = await self.__read_holding_registers_with_retry(address, 2)
-        if result is None or self._client is None:
+        result = await self.__read_holding_registers(address, 2)
+        if result is None:
             return None
-        converted = self._client.convert_from_registers(
-            result, self._client.DATATYPE.INT32, "little"
-        )
+        converted = decode_int32(result, word_order="little")
         if converted is not None and isinstance(converted, (int, float)):
             return int(converted)
         return None
 
     async def _read_holding_uint32(self, address: int) -> int | None:
-        result = await self.__read_holding_registers_with_retry(address, 2)
-        if result is None or self._client is None:
+        result = await self.__read_holding_registers(address, 2)
+        if result is None:
             return None
-        converted = self._client.convert_from_registers(
-            result, self._client.DATATYPE.UINT32, "little"
-        )
+        converted = decode_uint32(result, word_order="little")
         if converted is not None and isinstance(converted, (int, float)):
             return int(converted)
         return None
 
     async def _write_holding_uint32(self, address: int, value: int | None) -> None:
-        if value is None or self._client is None:
+        if value is None:
             return
-        payload = self._client.convert_to_registers(
-            int(value), self._client.DATATYPE.UINT32, "little"
-        )
+        payload = encode_uint32(int(value), word_order="little")
         if self.coordinator is not None:
             await self.coordinator.enqueue_backend(
                 self.__write_holding_registers, address, payload
@@ -376,12 +323,10 @@ class DanthermModbus:
             await self.__write_holding_registers(address, payload)
 
     async def _read_holding_uint64(self, address: int) -> int | None:
-        result = await self.__read_holding_registers_with_retry(address, 4)
-        if result is None or self._client is None:
+        result = await self.__read_holding_registers(address, 4)
+        if result is None:
             return None
-        converted = self._client.convert_from_registers(
-            result, self._client.DATATYPE.UINT64, "little"
-        )
+        converted = decode_uint64(result, word_order="little")
         if converted is not None and isinstance(converted, (int, float)):
             return int(converted)
         return None
@@ -389,12 +334,10 @@ class DanthermModbus:
     async def _read_holding_float32(
         self, address: int, precision: int | None
     ) -> float | None:
-        result = await self.__read_holding_registers_with_retry(address, 2)
-        if result is None or self._client is None:
+        result = await self.__read_holding_registers(address, 2)
+        if result is None:
             return None
-        converted = self._client.convert_from_registers(
-            result, self._client.DATATYPE.FLOAT32, "little"
-        )
+        converted = decode_float32(result, word_order="little")
         if converted is not None and isinstance(converted, (int, float)):
             value = float(converted)
             if precision is not None:
@@ -406,11 +349,9 @@ class DanthermModbus:
         return None
 
     async def _write_holding_float32(self, address: int, value: float | None) -> None:
-        if value is None or self._client is None:
+        if value is None:
             return
-        payload = self._client.convert_to_registers(
-            value, self._client.DATATYPE.FLOAT32, "little"
-        )
+        payload = encode_float32(value, word_order="little")
         if self.coordinator is not None:
             await self.coordinator.enqueue_backend(
                 self.__write_holding_registers, address, payload

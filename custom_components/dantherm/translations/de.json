@@ -617,9 +617,6 @@
     "unsupported_by_firmware": {
       "message": "Die Funktionen in dieser Aktion werden von der Firmware-Version des Geräts nicht unterstützt."
     },
-    "pymodbus_version": {
-      "message": "Die Dantherm-Integration erfordert pymodbus Version %s oder höher, aber Version %s ist installiert."
-    },
     "disable_notifications": {
       "message": "Benachrichtigungen können in den Integrationsoptionen deaktiviert werden."
     },

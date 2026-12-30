@@ -10,6 +10,7 @@ from homeassistant.components.calendar import CalendarEvent
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_HOME, STATE_OFF, STATE_ON, STATE_UNKNOWN
 from homeassistant.core import _LOGGER, HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util.dt import DEFAULT_TIME_ZONE, now as ha_now, parse_datetime
 
@@ -203,10 +204,10 @@ class DanthermAdaptiveManager:
         if current_operation is None:
             return
 
-        await self._set_adaptive_target_operation(
+        if await self._set_adaptive_target_operation(
             restore_operation, current_operation
-        )
-        self._startup_restore_operation = None
+        ):
+            self._startup_restore_operation = None
 
     def _calculate_event_end_time(self, event: CalendarEvent) -> datetime:
         """Calculate the proper end time for a calendar event.
@@ -534,9 +535,16 @@ class DanthermAdaptiveManager:
                 elif action == "end":
                     state = False
 
-                await self.coordinator.async_set_entity_state_from_entity_id(
-                    entity.entity_id, state
-                )
+                try:
+                    await self.coordinator.async_set_entity_state_from_entity_id(
+                        entity.entity_id, state
+                    )
+                except HomeAssistantError as err:
+                    _LOGGER.warning(
+                        "Could not set %s for calendar event: %s",
+                        entity.entity_id,
+                        err,
+                    )
 
             return
 
@@ -613,13 +621,16 @@ class DanthermAdaptiveManager:
 
     async def _set_adaptive_target_operation(
         self, target_operation: str | None, current_operation: str | None
-    ) -> None:
-        """Set the adaptive target operation."""
+    ) -> bool:
+        """Set the adaptive target operation and return whether that succeeded.
+
+        This runs as part of a poll, so a rejected write must not fail the poll.
+        """
         current_time = ha_now()
 
         # Change the operation mode if any and different from the current operation
         if not target_operation or target_operation == current_operation:
-            return
+            return True
 
         # Set the operation change timeout
         self._operation_change_timeout = current_time + timedelta(
@@ -628,13 +639,19 @@ class DanthermAdaptiveManager:
 
         _LOGGER.info("Target operation = %s", target_operation)
 
-        if self.coordinator is not None:
-            await self.coordinator.async_set_entity_state_by_key(
-                ATTR_OPERATION_SELECTION, target_operation
+        try:
+            if self.coordinator is not None:
+                await self.coordinator.async_set_entity_state_by_key(
+                    ATTR_OPERATION_SELECTION, target_operation
+                )
+            else:
+                await self.set_operation_selection(target_operation)
+        except HomeAssistantError as err:
+            _LOGGER.warning(
+                "Could not set target operation %s: %s", target_operation, err
             )
-            return
-
-        await self.set_operation_selection(target_operation)
+            return False
+        return True
 
     def _is_operation_change_pending(self) -> bool:
         """Return True when operation selection write is currently pending."""

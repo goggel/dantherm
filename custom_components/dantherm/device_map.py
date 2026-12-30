@@ -41,7 +41,6 @@ from .modbus import (
     Hac1ComponentClass,
 )
 
-REQUIRED_PYMODBUS_VERSION = "3.8.3"
 
 REQUIRED_FIRMWARE_2 = 2.70
 REQUIRED_FIRMWARE_3 = 3.08
@@ -666,6 +665,9 @@ COVERS: tuple[DanthermCoverEntityDescription, ...] = (
         data_getavailable=ATTR_BYPASS_AVAILABLE,
         data_setinternal=ATTR_BYPASS_DAMPER,
         data_getinternal=ATTR_BYPASS_DAMPER,
+        # The unit reports these states once it starts to move the damper
+        state_open=BypassDamperState.Opening,
+        state_close=BypassDamperState.Closing,
         state_opening=BypassDamperState.Opening,
         state_opened=BypassDamperState.Opened,
         state_closing=BypassDamperState.Closing,

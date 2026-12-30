@@ -1,5 +1,6 @@
 {
   "name": "Dantherm",
+  "homeassistant": "2026.9.0",
   "zip_release": true,
   "hide_default_branch": false,
   "filename": "dantherm.zip",

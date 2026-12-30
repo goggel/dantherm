@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import ipaddress
 import logging
 import os
@@ -12,10 +11,13 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.components.modbus import async_get_temporary_unit
 from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT, CONF_SCAN_INTERVAL
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers import entity_registry as er
+from modbus_connection import ModbusTcpParams
 
 from .const import DEFAULT_NAME, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
 from .device import DanthermDevice
@@ -234,12 +236,14 @@ class DanthermConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors[CONF_HOST] = "invalid_host"
             else:
                 # Test connection and determine unique id (serial) when not in debug mode
-                device: DanthermDevice | None = None
                 try:
-                    device = DanthermDevice(
-                        self.hass, name, host, port, 1, scan_interval, None
-                    )
-                    await device.async_init_and_connect()
+                    async with async_get_temporary_unit(
+                        self.hass, ModbusTcpParams(host=host, port=port), 1
+                    ) as unit:
+                        device = DanthermDevice(
+                            self.hass, name, host, unit, scan_interval, None
+                        )
+                        await device.async_init_and_connect()
 
                     # Prefer serial as config entry unique id to avoid duplicates across IP changes
                     if IS_DEBUG:
@@ -249,13 +253,11 @@ class DanthermConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         unique = str(device.get_device_serial_number)
                     await self.async_set_unique_id(unique)
                     self._abort_if_unique_id_configured()
+                except AbortFlow:
+                    raise
                 except Exception:
                     _LOGGER.exception("Failed to connect during config flow")
                     errors["base"] = "cannot_connect"
-                finally:
-                    if device is not None:
-                        with contextlib.suppress(Exception):
-                            await device.disconnect_and_close()
 
                 if not errors:
                     # Create config entry data with numeric scan_interval

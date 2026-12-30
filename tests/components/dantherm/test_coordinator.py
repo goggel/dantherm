@@ -311,7 +311,7 @@ class TestDanthermCoordinator:
         )
         mock_hub.async_get_test = AsyncMock(return_value=state)
         device = DanthermDevice(
-            hass, "TestDevice", "localhost", 1, 1, 5, mock_config_entry
+            hass, "TestDevice", "localhost", MagicMock(), 5, mock_config_entry
         )
         device.coordinator = coordinator
         description = DanthermEntityDescription(
@@ -539,16 +539,14 @@ class TestDanthermCoordinator:
         await coordinator.async_add_entity(mock_entity)
         assert mock_entity in coordinator._entities
 
-        # Initialize data dict and mock disconnect to prevent errors
+        # Initialize data dict to prevent errors
         coordinator.data = {}
-        mock_hub.disconnect_and_close = AsyncMock()
         coordinator.async_shutdown = AsyncMock()
 
-        # Test removing entity (will call disconnect when no entities left)
+        # Test removing entity (will shut down when no entities left)
         await coordinator.async_remove_entity(mock_entity)
         assert mock_entity not in coordinator._entities
         coordinator.async_shutdown.assert_awaited_once()
-        mock_hub.disconnect_and_close.assert_awaited_once()
 
         await _cancel_coordinator_tasks()
 

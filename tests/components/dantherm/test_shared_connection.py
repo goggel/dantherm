@@ -1,0 +1,466 @@
+"""Test the integration against a fake unit on the shared Modbus connection."""
+
+import asyncio
+from collections.abc import AsyncGenerator
+from datetime import datetime
+from pathlib import Path
+import time
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import custom_components
+from custom_components.dantherm import modbus as dantherm_modbus
+from custom_components.dantherm.const import DOMAIN
+from custom_components.dantherm.coordinator import DanthermCoordinator
+from custom_components.dantherm.device import DanthermDevice
+from modbus_connection import ModbusTcpParams
+import pytest
+import pytest_socket
+
+from homeassistant.components.modbus import async_get_unit
+from homeassistant.components.modbus.connection import async_get_connection_info
+from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
+
+from tests.common import MockConfigEntry
+
+from .fake_uvc import FakeUVC, f32, u32
+
+
+@pytest.fixture(autouse=True)
+def setup_environment(
+    hass: HomeAssistant,
+    enable_custom_integrations: None,
+    socket_enabled: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Load this repository's integration and allow local connections."""
+    monkeypatch.setattr(
+        custom_components,
+        "__path__",
+        [str(Path(dantherm_modbus.__file__).parents[1])],
+    )
+    pytest_socket.socket_allow_hosts(["127.0.0.1"], allow_unix_socket=True)
+    sleep = asyncio.sleep
+
+    async def short_sleep(delay: float, *args: Any) -> None:
+        await sleep(min(delay, 0.01))
+
+    monkeypatch.setattr(dantherm_modbus.asyncio, "sleep", short_sleep)
+
+
+@pytest.fixture
+async def uvc() -> AsyncGenerator[FakeUVC]:
+    """Run a fake unit."""
+    server = await FakeUVC().start()
+    yield server
+    await server.stop()
+
+
+@pytest.fixture
+async def entry(hass: HomeAssistant, uvc: FakeUVC) -> AsyncGenerator[MockConfigEntry]:
+    """Return a config entry for the fake unit."""
+    config_entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=5,
+        unique_id="1234",
+        data={
+            "name": "Dantherm",
+            "host": "127.0.0.1",
+            "port": uvc.port,
+            "scan_interval": 30,
+            "manufacturer": "Dantherm",
+        },
+        options={"disable_notifications": True},
+    )
+    config_entry.add_to_hass(hass)
+    yield config_entry
+    if config_entry.state is ConfigEntryState.LOADED:
+        await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.fixture
+async def coordinator(
+    hass: HomeAssistant, uvc: FakeUVC, entry: MockConfigEntry
+) -> DanthermCoordinator:
+    """Set up the entry and return its coordinator."""
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    uvc.reads.clear()
+    uvc.writes.clear()
+    return hass.data[DOMAIN][entry.entry_id]["coordinator"]
+
+
+def entity_id(
+    hass: HomeAssistant, entry: MockConfigEntry, platform: str, key: str
+) -> str:
+    """Look up an entity id by entity key."""
+    found = er.async_get(hass).async_get_entity_id(
+        platform, DOMAIN, f"{entry.entry_id}_{key}"
+    )
+    assert found
+    return found
+
+
+async def test_poll_reads_each_register_once(
+    coordinator: DanthermCoordinator, uvc: FakeUVC
+) -> None:
+    """Test that a poll does not request a register twice."""
+    await coordinator.async_refresh()
+
+    assert uvc.reads
+    assert len(uvc.reads) == len(set(uvc.reads))
+
+
+async def test_connection_is_shared_restored_and_closed(
+    hass: HomeAssistant,
+    coordinator: DanthermCoordinator,
+    entry: MockConfigEntry,
+    uvc: FakeUVC,
+) -> None:
+    """Test the life cycle of the connection shared with other integrations."""
+    uvc.drop_connections()
+    await asyncio.sleep(0.05)
+    uvc.put(136, f32(22.5))
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    assert coordinator.data["extract_temperature"]["state"] == 22.5
+
+    other = MockConfigEntry(domain="other")
+    other.add_to_hass(hass)
+    unit = async_get_unit(
+        hass, other, ModbusTcpParams(host="127.0.0.1", port=uvc.port), 1
+    )
+    await asyncio.gather(
+        unit.read_holding_registers(132, 2), coordinator.async_refresh()
+    )
+    assert uvc.max_open_connections == 1
+
+    await other._async_process_on_unload(hass)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await asyncio.sleep(0.05)
+    assert uvc.open_connections == 0
+    assert not async_get_connection_info(hass)
+
+
+@pytest.mark.parametrize(
+    ("service", "damper", "active_mode", "written"),
+    [
+        ("open_cover", 0, 0x0002, 0x0080),
+        ("close_cover", 255, 0x0082, 0x8080),
+        ("open_cover", 255, 0x0082, None),
+        ("close_cover", 0, 0x0002, None),
+    ],
+)
+async def test_bypass_damper(
+    hass: HomeAssistant,
+    coordinator: DanthermCoordinator,
+    entry: MockConfigEntry,
+    uvc: FakeUVC,
+    service: str,
+    damper: int,
+    active_mode: int,
+    written: int | None,
+) -> None:
+    """Test that the bypass cover toggles the manual bypass."""
+    uvc.put(198, u32(damper))
+    uvc.put(168, u32(active_mode))
+    await coordinator.async_refresh()
+
+    await hass.services.async_call(
+        "cover",
+        service,
+        {"entity_id": entity_id(hass, entry, "cover", "bypass_damper")},
+        blocking=True,
+    )
+
+    assert uvc.writes == ([] if written is None else [(168, u32(written))])
+
+
+async def test_bypass_damper_shows_movement(
+    hass: HomeAssistant,
+    coordinator: DanthermCoordinator,
+    entry: MockConfigEntry,
+) -> None:
+    """Test that the cover is opening until the next poll."""
+    cover = entity_id(hass, entry, "cover", "bypass_damper")
+    assert hass.states.get(cover).state == "closed"
+
+    await hass.services.async_call(
+        "cover", "open_cover", {"entity_id": cover}, blocking=True
+    )
+
+    assert hass.states.get(cover).state == "opening"
+
+
+async def test_rejected_write_raises(
+    hass: HomeAssistant,
+    coordinator: DanthermCoordinator,
+    entry: MockConfigEntry,
+    uvc: FakeUVC,
+) -> None:
+    """Test that an action fails if the unit rejects the write."""
+    uvc.reject_writes = True
+
+    with pytest.raises(HomeAssistantError, match="Writing register"):
+        await hass.services.async_call(
+            "select",
+            "select_option",
+            {
+                "entity_id": entity_id(hass, entry, "select", "fan_level_selection"),
+                "option": "3",
+            },
+            blocking=True,
+        )
+
+
+async def test_rejected_adaptive_write_keeps_poll(
+    coordinator: DanthermCoordinator, uvc: FakeUVC
+) -> None:
+    """Test that a rejected automatic operation change is retried, not fatal."""
+    coordinator.hub._startup_restore_operation = "level_3"
+    uvc.reject_writes = True
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    assert uvc.writes
+
+    uvc.reject_writes = False
+    uvc.writes.clear()
+    await coordinator.async_refresh()
+    assert uvc.writes == [(168, u32(0x0004)), (324, u32(3))]
+    assert coordinator.hub._startup_restore_operation is None
+
+
+@pytest.mark.parametrize(
+    ("current_mode", "active_mode", "written"),
+    [
+        pytest.param(1, 0x0004, [(324, u32(3))], id="manual"),
+        pytest.param(2, 0x0002, [(168, u32(4)), (324, u32(3))], id="demand"),
+        pytest.param(5, 0x0010, [(168, u32(4)), (324, u32(3))], id="away"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("platform", "key", "service", "data"),
+    [
+        ("fan", "ventilation", "set_percentage", {"percentage": 75}),
+        ("select", "fan_level_selection", "select_option", {"option": "3"}),
+    ],
+)
+async def test_fan_level_needs_manual_mode(
+    hass: HomeAssistant,
+    coordinator: DanthermCoordinator,
+    entry: MockConfigEntry,
+    uvc: FakeUVC,
+    current_mode: int,
+    active_mode: int,
+    written: list[tuple[int, list[int]]],
+    platform: str,
+    key: str,
+    service: str,
+    data: dict[str, Any],
+) -> None:
+    """Test that setting a fan level switches to manual mode first."""
+    uvc.put(472, u32(current_mode))
+    uvc.put(168, u32(active_mode))
+    await coordinator.async_refresh()
+    uvc.writes.clear()
+
+    await hass.services.async_call(
+        platform,
+        service,
+        {"entity_id": entity_id(hass, entry, platform, key), **data},
+        blocking=True,
+    )
+
+    assert uvc.writes == written
+
+
+async def test_fan_preset_is_not_overridden_by_level(
+    hass: HomeAssistant,
+    coordinator: DanthermCoordinator,
+    entry: MockConfigEntry,
+    uvc: FakeUVC,
+) -> None:
+    """Test that turning on with a preset does not end up in manual mode."""
+    uvc.put(472, u32(1))
+    uvc.put(168, u32(0x0004))
+    await coordinator.async_refresh()
+
+    await hass.services.async_call(
+        "fan",
+        "turn_on",
+        {
+            "entity_id": entity_id(hass, entry, "fan", "ventilation"),
+            "preset_mode": "automatic",
+        },
+        blocking=True,
+    )
+
+    assert uvc.writes == [(168, u32(0x0002))]
+
+
+@pytest.mark.parametrize(
+    ("humidity", "levels"),
+    [
+        ((29, 31, 32, 33), ["0", "0", "0", "1"]),
+        ((41, 39, 38, 42, 43), ["2", "2", "1", "1", "2"]),
+        ((61, 59, 58), ["3", "3", "2"]),
+        ((20, 70, 20), ["0", "3", "0"]),
+    ],
+)
+async def test_humidity_level_hysteresis(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    uvc: FakeUVC,
+    humidity: tuple[int, ...],
+    levels: list[str],
+) -> None:
+    """Test that the level only changes once the hysteresis is exceeded."""
+    uvc.put(196, u32(humidity[0]))
+    er.async_get(hass).async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{entry.entry_id}_humidity_level",
+        config_entry=entry,
+        disabled_by=None,
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+
+    result = [coordinator.data["humidity_level"]["state"]]
+    for value in humidity[1:]:
+        uvc.put(196, u32(value))
+        await coordinator.async_refresh()
+        result.append(coordinator.data["humidity_level"]["state"])
+
+    assert result == levels
+
+
+async def test_failed_first_poll_is_retried(
+    hass: HomeAssistant, entry: MockConfigEntry, uvc: FakeUVC
+) -> None:
+    """Test that a failing first poll cleans up and can be set up again."""
+    uvc.failing_reads.add(472)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.entry_id not in hass.data[DOMAIN]
+    assert not async_get_connection_info(hass)
+
+    uvc.failing_reads.clear()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_backend_survives_cancelled_caller(
+    hass: HomeAssistant, coordinator: DanthermCoordinator, uvc: FakeUVC
+) -> None:
+    """Test that writes continue after a caller was cancelled while waiting."""
+    async with coordinator._rw_lock:
+        task = hass.async_create_task(coordinator.hub.set_week_program_selection(1))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0)
+
+    await coordinator.hub.set_week_program_selection(2)
+
+    assert uvc.writes[-1] == (466, u32(2))
+
+
+@pytest.mark.parametrize(
+    "local_time", [datetime(2026, 1, 15, 12), datetime(2026, 7, 15, 12)]
+)
+async def test_device_time(
+    hass: HomeAssistant,
+    coordinator: DanthermCoordinator,
+    uvc: FakeUVC,
+    monkeypatch: pytest.MonkeyPatch,
+    local_time: datetime,
+) -> None:
+    """Test that the clock is read as local time, as Home Assistant OS runs."""
+    await hass.config.async_update(time_zone="Europe/Berlin")
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    time.tzset()
+    try:
+        local = local_time.replace(tzinfo=dt_util.get_default_time_zone())
+        uvc.put(108, u32(int(local_time.replace(tzinfo=dt_util.UTC).timestamp())))
+        with patch("custom_components.dantherm.helpers.ha_now", return_value=local):
+            assert await coordinator.hub.async_get_current_datetime() == local
+        assert coordinator.hub._to_device_timestamp(local) == int(
+            local_time.replace(tzinfo=dt_util.UTC).timestamp()
+        )
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+async def test_rediscovery_updates_host(
+    hass: HomeAssistant, entry: MockConfigEntry, uvc: FakeUVC
+) -> None:
+    """Test that a unit found at another address is matched by serial number."""
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "host": "localhost"}
+    )
+    hass.data[DOMAIN][entry.entry_id] = {"setup_attempts": 3}
+    connect = DanthermDevice.async_init_and_connect
+
+    async def connect_unless_old_host(device: DanthermDevice) -> Any:
+        if device._host == "localhost":
+            raise ValueError("no answer")
+        return await connect(device)
+
+    with (
+        patch.object(DanthermDevice, "async_init_and_connect", connect_unless_old_host),
+        patch(
+            "custom_components.dantherm.async_discover",
+            AsyncMock(return_value=[{"ip": "127.0.0.1", "name": "Ventilation unit"}]),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.data["host"] == "127.0.0.1"
+    assert uvc.max_open_connections == 1
+
+
+async def test_config_flow(hass: HomeAssistant, uvc: FakeUVC) -> None:
+    """Test the config flow, including a second attempt for the same unit."""
+
+    async def submit(host: str) -> Any:
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_USER}
+        )
+        for user_input in (
+            {"manufacturer": "Dantherm"},
+            {"use_discovery": False},
+            {"name": "Dantherm", "host": host, "port": uvc.port},
+        ):
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"], user_input
+            )
+        await hass.async_block_till_done()
+        return result
+
+    result = await submit("127.0.0.1")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    entry = result["result"]
+    assert entry.unique_id == "1234"
+    assert entry.state is ConfigEntryState.LOADED
+
+    hass.config_entries.async_update_entry(entry, data={**entry.data, "host": "old"})
+    result = await submit("127.0.0.1")
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
