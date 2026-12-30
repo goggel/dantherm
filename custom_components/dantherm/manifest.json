@@ -4,6 +4,7 @@
   "codeowners": ["@Tvalley71"],
   "config_flow": true,
   "dependencies": ["modbus", "http", "network"],
+  "dhcp": [{ "macaddress": "00256F*" }],
   "documentation": "https://github.com/Tvalley71/dantherm",
   "integration_type": "device",
   "iot_class": "local_polling",

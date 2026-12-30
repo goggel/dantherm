@@ -17,6 +17,7 @@ from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT, CONF_SCAN_INTER
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 from modbus_connection import ModbusTcpParams
 
 from .const import DEFAULT_NAME, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
@@ -134,12 +135,73 @@ class DanthermConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             False  # Default to False; set in the discovery_option step
         )
         self._discovery_configured: bool = False
+        self._discovered_host: str = ""
 
     def _host_in_configuration_exists(self, host: str) -> bool:
         """Return True if host exists in configuration."""
         if IS_DEBUG:
             return False  # Allow duplicates in debug mode
         return host in dantherm_modbus_entries(self.hass)
+
+    async def _async_get_serial_number(self, name: str, host: str, port: int) -> str:
+        """Connect to a unit and return its serial number."""
+        async with async_get_temporary_unit(
+            self.hass, ModbusTcpParams(host=host, port=port), 1
+        ) as unit:
+            device = DanthermDevice(
+                self.hass, name, host, unit, DEFAULT_SCAN_INTERVAL, None
+            )
+            await device.async_init_and_connect()
+        return str(device.get_device_serial_number)
+
+    async def async_step_dhcp(
+        self, discovery_info: DhcpServiceInfo
+    ) -> ConfigFlowResult:
+        """Handle a unit that Home Assistant found by its MAC address."""
+        host = discovery_info.ip
+        if host in dantherm_modbus_entries(self.hass):
+            return self.async_abort(reason="already_configured")
+
+        try:
+            serial = await self._async_get_serial_number(
+                DEFAULT_NAME, host, DEFAULT_PORT
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("No ventilation unit answered at %s: %s", host, err)
+            return self.async_abort(reason="cannot_connect")
+
+        await self.async_set_unique_id(serial)
+        # A configured unit that got a new address keeps working
+        self._abort_if_unique_id_configured(updates={CONF_HOST: host})
+
+        self._discovered_host = host
+        self.context["title_placeholders"] = {"name": f"{DEFAULT_NAME} ({host})"}
+        return await self.async_step_discovery_confirm()
+
+    async def async_step_discovery_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Let the user add the discovered unit."""
+        if user_input is not None:
+            return self.async_create_entry(
+                title=user_input[CONF_NAME],
+                data={
+                    CONF_MANUFACTURER: user_input.get(CONF_MANUFACTURER),
+                    CONF_NAME: user_input[CONF_NAME],
+                    CONF_HOST: self._discovered_host,
+                    CONF_PORT: DEFAULT_PORT,
+                    CONF_SCAN_INTERVAL: DEFAULT_SCAN_INTERVAL,
+                },
+            )
+
+        schema = vol.Schema({vol.Required(CONF_NAME, default=DEFAULT_NAME): str})
+        if USE_MANUFACTURER_MAP:
+            schema = _get_manufacturer_schema().extend(schema.schema)
+        return self.async_show_form(
+            step_id="discovery_confirm",
+            data_schema=schema,
+            description_placeholders={"host": self._discovered_host},
+        )
 
     async def async_step_manufacturer(
         self, user_input: dict[str, Any] | None = None
@@ -237,20 +299,14 @@ class DanthermConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             else:
                 # Test connection and determine unique id (serial) when not in debug mode
                 try:
-                    async with async_get_temporary_unit(
-                        self.hass, ModbusTcpParams(host=host, port=port), 1
-                    ) as unit:
-                        device = DanthermDevice(
-                            self.hass, name, host, unit, scan_interval, None
-                        )
-                        await device.async_init_and_connect()
+                    serial = await self._async_get_serial_number(name, host, port)
 
                     # Prefer serial as config entry unique id to avoid duplicates across IP changes
                     if IS_DEBUG:
                         # In debug mode, allow multiple instances by making unique ID more unique
                         unique = f"{host}_{int(time.time() * 1000) % 100000}"  # Add timestamp suffix
                     else:
-                        unique = str(device.get_device_serial_number)
+                        unique = serial
                     await self.async_set_unique_id(unique)
                     self._abort_if_unique_id_configured()
                 except AbortFlow:

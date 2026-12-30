@@ -23,6 +23,14 @@
           "name": "Voer prefix in voor de apparaat entiteiten",
           "port": "TCP-poortnummer"
         }
+      },
+      "discovery_confirm": {
+        "title": "Ventilatie-eenheid gevonden",
+        "description": "Er is een ventilatie-eenheid gevonden op {host}. Wilt u deze toevoegen?",
+        "data": {
+          "manufacturer": "Fabrikant",
+          "name": "Voer prefix in voor de apparaat entiteiten"
+        }
       }
     },
     "error": {
@@ -32,7 +40,9 @@
     },
     "abort": {
       "invalid_host": "Ongeldige host of IP-adres.",
-      "already_configured": "Apparaat is al geconfigureerd."
+      "already_configured": "Apparaat is al geconfigureerd.",
+      "already_in_progress": "Dit apparaat wordt al geconfigureerd.",
+      "cannot_connect": "Kan geen verbinding maken."
     }
   },
   "options": {

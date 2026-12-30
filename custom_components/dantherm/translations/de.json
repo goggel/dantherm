@@ -23,6 +23,14 @@
           "name": "Geben Sie ein Präfix für die Geräte-Entitäten ein.",
           "port": "TCP-Portnummer"
         }
+      },
+      "discovery_confirm": {
+        "title": "Lüftungsanlage gefunden",
+        "description": "Unter {host} wurde eine Lüftungsanlage gefunden. Möchten Sie sie hinzufügen?",
+        "data": {
+          "manufacturer": "Hersteller",
+          "name": "Geben Sie ein Präfix für die Geräte-Entitäten ein."
+        }
       }
     },
     "error": {
@@ -32,7 +40,9 @@
     },
     "abort": {
       "invalid_host": "Ungültiger Host oder ungültige IP-Adresse.",
-      "already_configured": "Gerät ist bereits konfiguriert."
+      "already_configured": "Gerät ist bereits konfiguriert.",
+      "already_in_progress": "Dieses Gerät wird bereits eingerichtet.",
+      "cannot_connect": "Verbindung zum Gerät nicht möglich."
     }
   },
   "options": {

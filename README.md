@@ -1,6 +1,6 @@
 # Dantherm
 
-Home Assistant integration for Dantherm ventilation units.
+Home Assistant integration for Dantherm ventilation units. It also works with ventilation units from **Fränkische** (profi-air); select _Fränkische_ as the manufacturer during setup.
 
 [![Installations](https://img.shields.io/endpoint?url=https://ha-analytics.vaskivskyi.com/badges/dantherm/total.json&style=for-the-badge&color=blue)](https://github.com/Tvalley71/dantherm)
 
@@ -228,6 +228,10 @@ Idle.
 ### Configuration
 
 After installation, add the Dantherm integration to your Home Assistant configuration.
+
+Home Assistant recognizes units by their MAC address (`00:25:6F`) when they request an IP address, and then offers them under **Settings > Devices & services** as discovered. If the unit is in another subnet than Home Assistant, this only works if an integration for your router provides its clients as device trackers. If the unit gets a new IP address, the integration is updated in the same way.
+
+To add a unit manually:
 
 1. In Home Assistant, go to **Configuration > Integrations.**
 2. Click the **+** button to add a new integration.

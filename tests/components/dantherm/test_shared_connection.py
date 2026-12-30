@@ -19,11 +19,13 @@ import pytest_socket
 
 from homeassistant.components.modbus import async_get_unit
 from homeassistant.components.modbus.connection import async_get_connection_info
-from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+from homeassistant.config_entries import SOURCE_DHCP, SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
+from homeassistant.loader import async_get_dhcp
 from homeassistant.util import dt as dt_util
 
 from tests.common import MockConfigEntry
@@ -155,6 +157,9 @@ async def test_connection_is_shared_restored_and_closed(
         ("close_cover", 255, 0x0082, 0x8080),
         ("open_cover", 255, 0x0082, None),
         ("close_cover", 0, 0x0002, None),
+        # Manual bypass accepted, but the unit keeps the damper closed
+        ("open_cover", 0, 0x0084, None),
+        ("close_cover", 0, 0x0084, 0x8080),
     ],
 )
 async def test_bypass_damper(
@@ -464,3 +469,81 @@ async def test_config_flow(hass: HomeAssistant, uvc: FakeUVC) -> None:
 
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+async def start_dhcp_flow(hass: HomeAssistant, port: int) -> Any:
+    """Report the fake unit as Home Assistant's DHCP discovery does."""
+    with patch("custom_components.dantherm.config_flow.DEFAULT_PORT", port):
+        return await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": SOURCE_DHCP},
+            data=DhcpServiceInfo(
+                ip="127.0.0.1", hostname="", macaddress="00256f800000"
+            ),
+        )
+
+
+async def test_dhcp_matcher(hass: HomeAssistant) -> None:
+    """Test that Home Assistant looks for the MAC address range of the units."""
+    assert {"domain": DOMAIN, "macaddress": "00256F*"} in await async_get_dhcp(hass)
+
+
+async def test_dhcp_discovery(hass: HomeAssistant, uvc: FakeUVC) -> None:
+    """Test adding a discovered unit."""
+    result = await start_dhcp_flow(hass, uvc.port)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "discovery_confirm"
+    assert result["description_placeholders"] == {"host": "127.0.0.1"}
+    assert uvc.writes == []
+
+    duplicate = await start_dhcp_flow(hass, uvc.port)
+    assert duplicate["type"] is FlowResultType.ABORT
+    assert duplicate["reason"] == "already_in_progress"
+
+    with patch("custom_components.dantherm.config_flow.DEFAULT_PORT", uvc.port):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"manufacturer": "Fränkische", "name": "Lüftung"}
+        )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    entry = result["result"]
+    assert entry.title == "Lüftung"
+    assert entry.unique_id == "1234"
+    assert entry.data == {
+        "manufacturer": "Fränkische",
+        "name": "Lüftung",
+        "host": "127.0.0.1",
+        "port": uvc.port,
+        "scan_interval": 30,
+    }
+    assert entry.state is ConfigEntryState.LOADED
+
+    result = await start_dhcp_flow(hass, uvc.port)
+    assert result["reason"] == "already_configured"
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_dhcp_updates_address(
+    hass: HomeAssistant, entry: MockConfigEntry, uvc: FakeUVC
+) -> None:
+    """Test that a configured unit is found again at a new address."""
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "host": "192.0.2.1"}
+    )
+
+    result = await start_dhcp_flow(hass, uvc.port)
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+    assert entry.data["host"] == "127.0.0.1"
+
+
+async def test_dhcp_ignores_other_devices(hass: HomeAssistant, uvc: FakeUVC) -> None:
+    """Test that a device that does not answer like a unit is not offered."""
+    uvc.failing_reads.add(2)
+    result = await start_dhcp_flow(hass, uvc.port)
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "cannot_connect"

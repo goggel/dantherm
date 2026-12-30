@@ -23,6 +23,14 @@
           "name": "Préfixe à utiliser pour les entités",
           "port": "Numéro de port TCP"
         }
+      },
+      "discovery_confirm": {
+        "title": "Unité de ventilation trouvée",
+        "description": "Une unité de ventilation a été trouvée à l'adresse {host}. Voulez-vous l'ajouter ?",
+        "data": {
+          "manufacturer": "Fabricant",
+          "name": "Préfixe à utiliser pour les entités"
+        }
       }
     },
     "error": {
@@ -32,7 +40,9 @@
     },
     "abort": {
       "invalid_host": "Hôte ou adresse IP invalide.",
-      "already_configured": "L'appareil est déjà configuré."
+      "already_configured": "L'appareil est déjà configuré.",
+      "already_in_progress": "La configuration de cet appareil est déjà en cours.",
+      "cannot_connect": "Impossible de se connecter."
     }
   },
   "options": {

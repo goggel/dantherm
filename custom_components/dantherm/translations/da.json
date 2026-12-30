@@ -23,6 +23,14 @@
           "name": "Indtast prefix til din enheds entiteter",
           "port": "TCP-portnummer"
         }
+      },
+      "discovery_confirm": {
+        "title": "Ventilationsenhed fundet",
+        "description": "Der blev fundet en ventilationsenhed på {host}. Vil du tilføje den?",
+        "data": {
+          "manufacturer": "Producent",
+          "name": "Indtast prefix til din enheds entiteter"
+        }
       }
     },
     "error": {
@@ -32,7 +40,9 @@
     },
     "abort": {
       "invalid_host": "Ugyldig host eller IP-adresse.",
-      "already_configured": "Enhed er allerede konfigureret."
+      "already_configured": "Enhed er allerede konfigureret.",
+      "already_in_progress": "Enheden er allerede ved at blive konfigureret.",
+      "cannot_connect": "Kan ikke oprette forbindelse."
     }
   },
   "options": {

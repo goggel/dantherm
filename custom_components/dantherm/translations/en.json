@@ -23,6 +23,14 @@
           "name": "Enter prefix for the device entities",
           "port": "TCP port number"
         }
+      },
+      "discovery_confirm": {
+        "title": "Ventilation unit found",
+        "description": "A ventilation unit was found at {host}. Do you want to add it?",
+        "data": {
+          "manufacturer": "Manufacturer",
+          "name": "Enter prefix for the device entities"
+        }
       }
     },
     "error": {
@@ -32,7 +40,9 @@
     },
     "abort": {
       "invalid_host": "Invalid host or IP address.",
-      "already_configured": "Device is already configured."
+      "already_configured": "Device is already configured.",
+      "already_in_progress": "Setup for this device is already in progress.",
+      "cannot_connect": "Cannot connect to the device."
     }
   },
   "options": {
