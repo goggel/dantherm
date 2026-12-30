@@ -2,22 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import EntityPlatform
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import slugify
 
 from .const import DOMAIN
 from .device import DanthermDevice
-from .device_map import DanthermEntityDescription
+from .device_map import MANUFACTURER_FRAENKISCHE, DanthermEntityDescription
 
 if TYPE_CHECKING:
     from .coordinator import DanthermCoordinator
 
 _LOGGER = logging.getLogger(__name__)
+
+# Home Assistant turns "ä" into "a" in entity ids, German spells it "ae"
+GERMAN_UMLAUTS = str.maketrans(
+    {"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue"}
+)
 
 
 class DanthermEntity(CoordinatorEntity["DanthermCoordinator"]):
@@ -47,6 +55,23 @@ class DanthermEntity(CoordinatorEntity["DanthermCoordinator"]):
         self._attr_extra_state_attributes: dict[str, Any] | None = None
         self._added_to_coordinator = False
         self.entity_description: DanthermEntityDescription = description
+
+    @callback
+    def add_to_platform_start(
+        self,
+        hass: HomeAssistant,
+        platform: EntityPlatform,
+        parallel_updates: asyncio.Semaphore | None,
+    ) -> None:
+        """Suggest an entity id with German spelling for Fränkische units.
+
+        Entities that are already registered keep their entity id.
+        """
+        super().add_to_platform_start(hass, platform, parallel_updates)
+        if self._device.get_device_manufacturer != MANUFACTURER_FRAENKISCHE:
+            return
+        name = f"{self._device.get_device_name} {self.suggested_object_id or ''}"
+        self.entity_id = f"{platform.domain}.{slugify(name.translate(GERMAN_UMLAUTS))}"
 
     async def async_added_to_hass(self) -> None:
         """Register entity in coordinator."""

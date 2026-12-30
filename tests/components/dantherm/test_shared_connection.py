@@ -29,7 +29,7 @@ from homeassistant.config_entries import (
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 from homeassistant.loader import async_get_dhcp
 from homeassistant.util import dt as dt_util
@@ -754,3 +754,77 @@ async def test_dhcp_ignores_other_devices(hass: HomeAssistant, uvc: FakeUVC) -> 
     result = await start_dhcp_flow(hass, uvc.port)
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "cannot_connect"
+
+
+@pytest.mark.parametrize(
+    ("unit_type", "model"),
+    [
+        (4, "profi-air 180 flat"),
+        (11, "profi-air 250 flex"),
+        (15, "profi-air 360 flex"),
+        (27, "profi-air 130 flat"),
+    ],
+)
+async def test_fraenkische_model_and_entity_ids(
+    hass: HomeAssistant,
+    uvc: FakeUVC,
+    entry: MockConfigEntry,
+    unit_type: int,
+    model: str,
+) -> None:
+    """Test the model name and the spelling of new entity ids."""
+    hass.config.language = "de"
+    uvc.put(2, u32(unit_type << 24 | 0xFFFF))
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "manufacturer": "Fränkische", "name": "Fränkische"}
+    )
+    registry = er.async_get(hass)
+    kept = registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{entry.entry_id}_alarm",
+        config_entry=entry,
+        suggested_object_id="frankische_alarm",
+    )
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    device = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)[0]
+    assert device.manufacturer == device.name == "Fränkische"
+    assert device.model.startswith(model)
+
+    entries = er.async_entries_for_config_entry(registry, entry.entry_id)
+    ids = {item.entity_id for item in entries}
+    assert len(ids) > 20
+    assert kept.entity_id in ids
+    assert all(
+        entity_id.split(".")[1].startswith("fraenkische")
+        for entity_id in ids - {kept.entity_id}
+    )
+    assert "button.fraenkische_filter_zuruecksetzen" in ids
+
+
+async def test_dantherm_entity_ids_are_left_to_home_assistant(
+    hass: HomeAssistant, coordinator: DanthermCoordinator, entry: MockConfigEntry
+) -> None:
+    """Test that no entity id is suggested for other manufacturers."""
+    entries = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    assert entries
+    assert all(item.suggested_object_id is None for item in entries)
+
+
+@pytest.mark.parametrize("unit_type", [2, 7])
+async def test_bosch_model(
+    hass: HomeAssistant, uvc: FakeUVC, entry: MockConfigEntry, unit_type: int
+) -> None:
+    """Test that both type numbers of a Bosch unit show its name."""
+    uvc.put(2, u32(unit_type << 24 | 0xFFFF))
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "manufacturer": "Bosch"}
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    device = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)[0]
+    assert device.model.startswith("Vent 5000 C HR 230 W")

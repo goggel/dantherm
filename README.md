@@ -45,6 +45,20 @@ Users have also reported compatibility with the following units:
 
 <!-- END:shared-section -->
 
+Several manufacturers sell the same units under their own names. The type number identifies the unit:
+
+| Type number | Dantherm           | Fränkische         | Pluggit | Bosch [[1]](#unit-notes) |
+| ----------- | ------------------ | ------------------ | ------- | ------------------------ |
+| 1 / 6       | WG200 / HCV300 ALU | -                  | AP190   | Vent 5000 C HR 140 W     |
+| 2 / 7       | WG300 / HCV500 ALU | -                  | AP310   | Vent 5000 C HR 230 W     |
+| 3 / 8       | WG500 / HCV700 ALU | -                  | AP460   | Vent 5000 C HR 350 W     |
+| 4           | HCC 2              | profi-air 180 flat | AD160   | -                        |
+| 11          | HCV400 P1          | profi-air 250 flex | -       | -                        |
+| 15          | HCV460 P2          | profi-air 360 flex | -       | -                        |
+| 27          | RCC220 P2          | profi-air 130 flat | -       | -                        |
+
+<a name="unit-notes"></a>_[1] Derived from matching technical data (dimensions, weight, airflow). Please report the type number if you own one of these units. The newer Bosch V5001C uses a different cabinet and is not covered._
+
 > [!NOTE]
 > If you have a model not listed and are using this integration, please let me know by posting [here](https://github.com/Tvalley71/dantherm/discussions/new?category=general). Make sure to include both the model name and the unit type number.
 > The number can be found in the **Device Info** section on the integration page; if the unit is not recognized, it will be listed as "Unknown" followed by the number.

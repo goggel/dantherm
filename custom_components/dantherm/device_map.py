@@ -68,8 +68,18 @@ USE_MANUFACTURER_MAP = (
     DOMAIN == "dantherm"
 )  # Only use manufacturer map for the dantherm domain, not for pluggit
 
+MANUFACTURER_FRAENKISCHE: Final = "Fränkische"
 MANUFACTURER_MAP = {
-    "Bosch": {},
+    # Not reported by an owner yet, derived from the technical data: the units match
+    # the HCV300/500/700 ALU, which Pluggit sells with the type numbers 1 to 3
+    "Bosch": {
+        1: "Vent 5000 C HR 140 W",
+        2: "Vent 5000 C HR 230 W",
+        3: "Vent 5000 C HR 350 W",
+        6: "Vent 5000 C HR 140 W",
+        7: "Vent 5000 C HR 230 W",
+        8: "Vent 5000 C HR 350 W",
+    },
     "Dantherm": {
         1: "WG200",
         2: "WG300",
@@ -91,7 +101,13 @@ MANUFACTURER_MAP = {
         26: "RCV320 P1",
         27: "RCC220 P2",
     },
-    "Fränkische": {},
+    # Same units and type numbers as Dantherm: HCC 2, HCV400 P1, HCV460 P2, RCC220 P2
+    MANUFACTURER_FRAENKISCHE: {
+        4: "profi-air 180 flat",
+        11: "profi-air 250 flex",
+        15: "profi-air 360 flex",
+        27: "profi-air 130 flat",
+    },
     "Pluggit": {
         1: "AP190",
         2: "AP310",
