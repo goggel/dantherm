@@ -211,7 +211,7 @@ def active_instance_count(hass: HomeAssistant) -> int:
     """Return count of active entries (loaded or in setup)."""
     return sum(
         1
-        for e in hass.config_entries.async_entries(DOMAIN)
+        for e in hass.config_entries.async_entries(DOMAIN, include_ignore=False)
         if e.disabled_by is None
         and e.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS)
     )
@@ -226,7 +226,9 @@ def has_single_loaded_instance(hass: HomeAssistant) -> bool:
 def get_primary_entry_id(hass: HomeAssistant) -> str | None:
     """Return deterministic primary entry_id among active entries."""
     entries = [
-        e for e in hass.config_entries.async_entries(DOMAIN) if e.disabled_by is None
+        e
+        for e in hass.config_entries.async_entries(DOMAIN, include_ignore=False)
+        if e.disabled_by is None
     ]
     if not entries:
         return None

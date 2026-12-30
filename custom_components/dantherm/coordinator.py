@@ -654,6 +654,14 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
             )
         )
 
+    def _is_state_unknown(self, description: DanthermEntityDescription) -> bool:
+        """Check whether the state is not applicable at the moment."""
+        key = description.data_getunknown
+        return key is not None and bool(
+            getattr(self.hub, f"get_{key}", False)
+            or getattr(self.hub, f"get_{key}_unknown", False)
+        )
+
     async def async_get_entity_state(
         self, description: DanthermEntityDescription, *, apply_exclusions: bool = True
     ) -> Any:
@@ -677,12 +685,7 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
                     self._cache_current_entity_state(description.key, None)
                     return None
 
-            if description.data_getunknown and (
-                getattr(self.hub, f"get_{description.data_getunknown}", False)
-                or getattr(
-                    self.hub, f"get_{description.data_getunknown}_unknown", False
-                )
-            ):
+            if self._is_state_unknown(description):
                 state = None
             elif description.data_getinternal:
                 if description.key == ATTR_CALENDAR:
@@ -753,6 +756,11 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
             }
             try:
                 result = await fut
+            except asyncio.CancelledError:
+                # The queued write still runs, so let the next poll end the pending state
+                if pending_token is not None:
+                    self._mark_pending_executed(entity_key, pending_token)
+                raise
             except Exception:
                 # Only invalidate data still owned by this request. A newer write may
                 # already have replaced the optimistic value.
@@ -819,6 +827,8 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
             if key is not None
         }
 
+        previous_data = {key: self.data.get(key) for key in optimistic_tokens}
+
         # Update the in-memory cache (inject pending attr immediately)
         current_attrs = getattr(entity, "extra_state_attributes", None)
         updated_attrs = self._inject_pending_attr(entity_key, current_attrs)
@@ -854,17 +864,27 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
 
         try:
             result = await fut
+        except asyncio.CancelledError:
+            # The queued write still runs, so let the next poll end the pending state
+            if pending_token is not None:
+                self._mark_pending_executed(entity_key, pending_token)
+            raise
         except Exception:
             if pending_token is not None:
                 self._clear_pending(entity_key, pending_token)
             for key, token in optimistic_tokens.items():
                 if not self._is_optimistic_linked_state_current(key, token):
                     continue
-                self.data.pop(key, None)
-                if self._current_update_data is not None:
-                    self._current_update_data.pop(key, None)
                 if self._current_resolved_data is not None:
+                    # Let a running poll read the actual state
                     self._current_resolved_data.pop(key, None)
+                for states in (self.data, self._current_update_data):
+                    if states is None:
+                        continue
+                    if previous_data[key] is None:
+                        states.pop(key, None)
+                    else:
+                        states[key] = previous_data[key]
             self._write_pending_aware_states(entity, entity_key)
             raise
         else:
@@ -883,7 +903,11 @@ class DanthermCoordinator(DataUpdateCoordinator, DanthermStore):
 
         # Get the current state for the entity described by the description.
         state = await self.async_get_entity_state(description)
-        if state is None and not description.data_allow_none:
+        if (
+            state is None
+            and not description.data_allow_none
+            and not self._is_state_unknown(description)
+        ):
             return None
 
         # Determine the appropriate icon for the entity based on its state and description.

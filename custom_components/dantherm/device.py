@@ -614,6 +614,12 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
             return default
         return self.coordinator.get_entity_state_from_data(entity, default)
 
+    def _get_published_entity_state(self, entity: str, default: Any = None) -> Any:
+        """Get state from the last published snapshot, also while a poll is running."""
+        if self.coordinator is None:
+            return default
+        return self.coordinator.get_published_entity_state(entity, default)
+
     async def async_get_entity_state(self, entity: str, default: Any = None) -> Any:
         """Get cached entity state, resolving a Modbus read on a cache miss."""
 
@@ -1454,15 +1460,11 @@ class DanthermDevice(DanthermModbus, DanthermAdaptiveManager):
     async def async_get_fireplace_mode_exclude(self) -> bool:
         """Get fireplace mode exclude."""
 
-        if self._fireplace_present is not None:
-            return not self._fireplace_present
-
-        result = await self._read_holding_uint32(MODBUS_REGISTER_FIREPLACE_PRESENT)
-        _LOGGER.debug("Fireplace preset = %s", result)
-        if result is None:
-            self._attr_available = False
-            raise ValueError("Could not read fireplace capability from device")
-        self._fireplace_present = bool(result)
+        if self._fireplace_present is None:
+            result = await self._read_holding_uint32(MODBUS_REGISTER_FIREPLACE_PRESENT)
+            _LOGGER.debug("Fireplace present = %s", result)
+            # Keep the mode if the unit does not tell, as the rest works without it
+            self._fireplace_present = result is None or bool(result)
         return not self._fireplace_present
 
     @property

@@ -142,8 +142,8 @@ class TestDanthermCoordinator:
             == 0
         )
 
-    async def test_failed_linked_state_write_invalidates_cache(self) -> None:
-        """A failed latest write should invalidate control and linked state."""
+    async def test_failed_linked_state_write_restores_state(self) -> None:
+        """A failed latest write should restore control and linked state."""
         coordinator = object.__new__(DanthermCoordinator)
         coordinator.data = {"old": {"state": 1}}
         coordinator._current_update_data = {"old": {"state": 1}}
@@ -178,8 +178,9 @@ class TestDanthermCoordinator:
         with pytest.raises(OSError, match="write failed"):
             await coordinator.async_set_entity_state(entity, 0)
 
-        assert description.key not in coordinator.data
-        assert linked_state not in coordinator.data
+        for states in (coordinator.data, coordinator._current_update_data):
+            assert states[description.key] == {"state": {"target_temperature": 20}}
+            assert states[linked_state] == {"state": 20}
         assert linked_state not in coordinator._current_resolved_data
         assert not coordinator._pending_actions
 
@@ -619,7 +620,7 @@ class TestDanthermCoordinator:
     async def test_update_data_reads_calendar_outside_rw_lock(
         self, hass: HomeAssistant, mock_hub, mock_config_entry
     ) -> None:
-        """Adaptive calendar updates should run before the locked entity read loop."""
+        """Adaptive calendar updates may write, so they must not hold the lock."""
 
         coordinator = DanthermCoordinator(
             hass=hass,
@@ -640,18 +641,20 @@ class TestDanthermCoordinator:
         mock_hub.async_get_sensor_filtering = AsyncMock()
         mock_hub.async_get_bypass_maximum_temperature = AsyncMock()
 
-        entered_lock = False
+        lock_held = False
 
         class LockProbe:
             async def __aenter__(self):
-                nonlocal entered_lock
-                entered_lock = True
+                nonlocal lock_held
+                lock_held = True
 
             async def __aexit__(self, exc_type, exc, tb):
+                nonlocal lock_held
+                lock_held = False
                 return False
 
         async def _calendar_side_effect():
-            assert not entered_lock
+            assert not lock_held
             return "calendar-state"
 
         mock_hub.async_get_calendar.side_effect = _calendar_side_effect

@@ -229,7 +229,14 @@ Idle.
 
 After installation, add the Dantherm integration to your Home Assistant configuration.
 
-Home Assistant recognizes units by their MAC address (`00:25:6F`) when they request an IP address, and then offers them under **Settings > Devices & services** as discovered. If the unit is in another subnet than Home Assistant, this only works if an integration for your router provides its clients as device trackers. If the unit gets a new IP address, the integration is updated in the same way.
+Home Assistant recognizes units by their MAC address (`00:25:6F`) when they request an IP address, and then offers them under **Settings > Devices & services** as discovered. If the unit gets a new IP address, the integration is updated in the same way.
+
+If the unit is in another subnet (VLAN) than Home Assistant, it needs one of the following:
+
+- An integration for your router that provides its clients as device trackers, such as UniFi Network. Enable tracking of network clients, including wired clients, in its options. Home Assistant receives the clients when it starts, so restart it once while the unit is connected.
+- A network interface of Home Assistant in the subnet of the unit.
+
+The search during the manual setup only covers the subnets of Home Assistant.
 
 To add a unit manually:
 

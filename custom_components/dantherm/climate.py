@@ -186,17 +186,19 @@ class DanthermClimate(ClimateEntity, DanthermEntity, RestoreEntity):
             heating = state.get("heating")
 
             if (
-                not isinstance(current_temperature, int | float)
-                or isinstance(current_temperature, bool)
-                or not isinstance(target_temperature, int | float)
+                not isinstance(target_temperature, int | float)
                 or isinstance(target_temperature, bool)
-                or not isinstance(heating, bool)
+                or not isinstance(current_temperature, int | float | None)
+                or not isinstance(heating, bool | None)
             ):
                 self._attr_available = False
                 self._attr_changed = True
                 return
 
-            self._attr_current_temperature = float(current_temperature)
+            # The temperature is unknown while the bypass is open or in summer mode
+            self._attr_current_temperature = (
+                None if current_temperature is None else float(current_temperature)
+            )
         else:
             target_temperature = state
             heating = False
@@ -214,9 +216,12 @@ class DanthermClimate(ClimateEntity, DanthermEntity, RestoreEntity):
                 self._last_target_temperature = target_temperature
                 self._attr_target_temperature = target_temperature
                 self._attr_hvac_mode = HVACMode.HEAT
-                self._attr_hvac_action = (
-                    HVACAction.HEATING if heating else HVACAction.IDLE
-                )
+                if heating is None:
+                    self._attr_hvac_action = None
+                else:
+                    self._attr_hvac_action = (
+                        HVACAction.HEATING if heating else HVACAction.IDLE
+                    )
             else:
                 self._attr_hvac_mode = HVACMode.OFF
                 self._attr_hvac_action = HVACAction.OFF

@@ -120,25 +120,20 @@ async def test_build_operation_selections_requires_confirmed_fireplace(
     assert STATE_FIREPLACE not in device.get_preset_modes
 
 
-async def test_build_operation_selections_retries_unknown_fireplace(
+async def test_build_operation_selections_keeps_unknown_fireplace(
     hass: HomeAssistant,
     standard_config_entry: MockConfigEntry,
 ) -> None:
-    """An unreadable fireplace capability should fail setup retryably."""
+    """An unreadable fireplace capability should not fail the setup."""
     device = DanthermDevice(
         hass, "TestDevice", "localhost", MagicMock(), 5, standard_config_entry
     )
 
-    with (
-        patch.object(device, "_read_holding_uint32", return_value=None),
-        pytest.raises(
-            ValueError, match="Could not read fireplace capability from device"
-        ),
-    ):
+    with patch.object(device, "_read_holding_uint32", return_value=None):
         await device.async_build_operation_selections()
 
-    assert device._fireplace_present is None
-    assert device._attr_available is False
+    assert STATE_FIREPLACE in device.get_operation_selections
+    assert STATE_FIREPLACE in device.get_preset_modes
 
 
 async def test_build_operation_selections_filters_device_features(

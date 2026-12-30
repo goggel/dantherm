@@ -121,10 +121,8 @@ class DanthermAdaptiveManager:
         """Get device ID - implemented in DanthermDevice."""
         raise NotImplementedError("This method is implemented in DanthermDevice")
 
-    def _get_cached_entity_state(
-        self, entity: str, default: Any = None
-    ) -> Any:
-        """Get cached entity state - implemented in DanthermDevice."""
+    def _get_published_entity_state(self, entity: str, default: Any = None) -> Any:
+        """Get published entity state - implemented in DanthermDevice."""
         raise NotImplementedError("This method is implemented in DanthermDevice")
 
     def get_current_operation(self) -> str | None:
@@ -392,7 +390,7 @@ class DanthermAdaptiveManager:
 
         mode_name = trigger_name.split("_", maxsplit=1)[0]
         # Check if mode is switch on
-        if not self._get_cached_entity_state(f"{mode_name}_mode", False):
+        if not self._get_published_entity_state(f"{mode_name}_mode", False):
             return
 
         mode_data = self._adaptive_triggers[trigger_name]
@@ -410,7 +408,7 @@ class DanthermAdaptiveManager:
                 current_operation = self.get_current_operation()
 
                 # Get the trigger target operation from it's selection entity
-                target_operation = self._get_cached_entity_state(
+                target_operation = self._get_published_entity_state(
                     f"{mode_name}_operation_selection", None
                 )
 
@@ -606,17 +604,17 @@ class DanthermAdaptiveManager:
 
     async def _boost_mode_trigger_changed(self, event: Any) -> None:
         """Boost trigger state change callback."""
-        if self._get_cached_entity_state(ATTR_BOOST_MODE):
+        if self._get_published_entity_state(ATTR_BOOST_MODE):
             await self._adaptive_trigger_changed(CONF_BOOST_MODE_TRIGGER, event)
 
     async def _eco_mode_trigger_changed(self, event: Any) -> None:
         """Eco trigger state change callback."""
-        if self._get_cached_entity_state(ATTR_ECO_MODE):
+        if self._get_published_entity_state(ATTR_ECO_MODE):
             await self._adaptive_trigger_changed(CONF_ECO_MODE_TRIGGER, event)
 
     async def _home_mode_trigger_changed(self, event: Any) -> None:
         """Home trigger state change callback."""
-        if self._get_cached_entity_state(ATTR_HOME_MODE):
+        if self._get_published_entity_state(ATTR_HOME_MODE):
             await self._adaptive_trigger_changed(CONF_HOME_MODE_TRIGGER, event)
 
     async def _set_adaptive_target_operation(
@@ -662,7 +660,7 @@ class DanthermAdaptiveManager:
 
     def _get_adaptive_trigger_timeout(self, mode_name: str) -> datetime:
         """Get adaptive trigger timeout."""
-        minutes = self._get_cached_entity_state(f"{mode_name}_mode_timeout", 5)
+        minutes = self._get_published_entity_state(f"{mode_name}_mode_timeout", 5)
         return ha_now() + timedelta(minutes=minutes)
 
     def push_event(

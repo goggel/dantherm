@@ -311,15 +311,16 @@ async def test_options_flow_skips_empty_trigger_values(hass: HomeAssistant) -> N
     assert advanced_result["type"] is FlowResultType.FORM
     assert advanced_result["step_id"] == "advanced"
 
-    done_result = await hass.config_entries.options.async_configure(
-        result["flow_id"],
-        user_input={
-            CONF_DISABLE_TEMPERATURE_UNKNOWN: False,
-            CONF_DISABLE_NOTIFICATIONS: False,
-            CONF_ENABLE_SENSOR_FILTERING: False,
-            CONF_ENABLE_TIME_SYNCHRONIZATION: False,
-        },
-    )
+    with patch.object(hass.config_entries, "async_schedule_reload"):
+        done_result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            user_input={
+                CONF_DISABLE_TEMPERATURE_UNKNOWN: False,
+                CONF_DISABLE_NOTIFICATIONS: False,
+                CONF_ENABLE_SENSOR_FILTERING: False,
+                CONF_ENABLE_TIME_SYNCHRONIZATION: False,
+            },
+        )
     assert done_result["type"] is FlowResultType.CREATE_ENTRY
 
     final_options = done_result["data"]

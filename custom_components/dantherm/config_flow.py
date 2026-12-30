@@ -119,7 +119,8 @@ def host_valid(host: str) -> bool:
 def dantherm_modbus_entries(hass: HomeAssistant) -> set[str]:
     """Return the hosts already configured."""
     return {
-        entry.data[CONF_HOST] for entry in hass.config_entries.async_entries(DOMAIN)
+        entry.data[CONF_HOST]
+        for entry in hass.config_entries.async_entries(DOMAIN, include_ignore=False)
     }
 
 

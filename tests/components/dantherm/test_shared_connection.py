@@ -2,24 +2,30 @@
 
 import asyncio
 from collections.abc import AsyncGenerator
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 import time
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import custom_components
 from custom_components.dantherm import modbus as dantherm_modbus
 from custom_components.dantherm.const import DOMAIN
 from custom_components.dantherm.coordinator import DanthermCoordinator
 from custom_components.dantherm.device import DanthermDevice
+from custom_components.dantherm.helpers import is_primary_entry
 from modbus_connection import ModbusTcpParams
 import pytest
 import pytest_socket
 
 from homeassistant.components.modbus import async_get_unit
 from homeassistant.components.modbus.connection import async_get_connection_info
-from homeassistant.config_entries import SOURCE_DHCP, SOURCE_USER, ConfigEntryState
+from homeassistant.config_entries import (
+    SOURCE_DHCP,
+    SOURCE_IGNORE,
+    SOURCE_USER,
+    ConfigEntryState,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
@@ -222,6 +228,174 @@ async def test_rejected_write_raises(
             },
             blocking=True,
         )
+
+
+async def test_rejected_write_keeps_state(
+    hass: HomeAssistant,
+    coordinator: DanthermCoordinator,
+    entry: MockConfigEntry,
+    uvc: FakeUVC,
+) -> None:
+    """Test that an entity shows its last state again after a rejected write."""
+    select = entity_id(hass, entry, "select", "fan_level_selection")
+    before = hass.states.get(select).state
+    uvc.reject_writes = True
+
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            "select",
+            "select_option",
+            {"entity_id": select, "option": "3"},
+            blocking=True,
+        )
+
+    assert before == "2"
+    assert hass.states.get(select).state == before
+
+
+async def test_cancelled_action_does_not_stay_pending(
+    hass: HomeAssistant, coordinator: DanthermCoordinator, uvc: FakeUVC
+) -> None:
+    """Test that adaptive triggers continue after an automation was restarted."""
+    async with coordinator._rw_lock:
+        task = hass.async_create_task(
+            coordinator.async_set_entity_state_by_key("operation_selection", "away")
+        )
+        await asyncio.sleep(0.05)
+        assert coordinator.hub._is_operation_change_pending()
+        task.cancel()
+    await asyncio.sleep(0.5)
+    assert uvc.writes == [(168, u32(0x0010))]
+
+    coordinator._pending_min_read_delay = timedelta(0)
+    await coordinator.async_refresh()
+    assert not coordinator.hub._is_operation_change_pending()
+
+
+async def test_trigger_during_poll(
+    coordinator: DanthermCoordinator,
+) -> None:
+    """Test that a trigger is noticed while a poll is running."""
+    coordinator.data["boost_mode"] = {"state": True}
+    trigger = coordinator.hub._adaptive_triggers["boost_mode_trigger"]
+    update_entity = coordinator.async_update_entity
+
+    async def trigger_and_update(*args: Any) -> Any:
+        if trigger["detected"] is None:
+            await coordinator.hub._boost_mode_trigger_changed(
+                Mock(
+                    data={"old_state": Mock(state="off"), "new_state": Mock(state="on")}
+                )
+            )
+            assert trigger["detected"]
+        return await update_entity(*args)
+
+    with patch.object(coordinator, "async_update_entity", trigger_and_update):
+        await coordinator.async_refresh()
+    assert coordinator.last_update_success
+
+
+async def test_temperature_is_unknown_with_open_bypass(
+    hass: HomeAssistant,
+    coordinator: DanthermCoordinator,
+    entry: MockConfigEntry,
+    uvc: FakeUVC,
+) -> None:
+    """Test that a temperature that does not apply is unknown, not unavailable."""
+    sensor = entity_id(hass, entry, "sensor", "exhaust_temperature")
+    uvc.put(198, u32(255))
+    await coordinator.async_refresh()
+    assert hass.states.get(sensor).state == "unknown"
+
+    uvc.put(198, u32(0))
+    await coordinator.async_refresh()
+    assert hass.states.get(sensor).state == "8.0"
+
+    uvc.failing_reads.add(138)
+    await coordinator.async_refresh()
+    assert hass.states.get(sensor).state == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("present", "available"), [(1, True), (0, False), (None, True)]
+)
+async def test_fireplace_mode(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    uvc: FakeUVC,
+    present: int | None,
+    available: bool,
+) -> None:
+    """Test that only a unit without a fireplace hides the fireplace mode."""
+    if present is None:
+        uvc.failing_reads.add(540)
+    else:
+        uvc.put(540, u32(present))
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    switch = er.async_get(hass).async_get_entity_id(
+        "switch", DOMAIN, f"{entry.entry_id}_fireplace_mode"
+    )
+    assert (switch is not None) is available
+    options = hass.states.get(
+        entity_id(hass, entry, "select", "operation_selection")
+    ).attributes["options"]
+    assert ("fireplace" in options) is available
+
+
+async def test_all_documented_features(
+    hass: HomeAssistant, entry: MockConfigEntry, uvc: FakeUVC
+) -> None:
+    """Test that a fully equipped unit gets the entities of all its components."""
+    components = 0x0002 | 0x0004 | 0x0010 | 0x0040 | 0x0080 | 0x0200 | 0x0400
+    uvc.put(2, u32(9 << 24 | components))
+    uvc.put(610, u32(components))
+    uvc.put(244, u32(0x0001 | 0x0010))  # HAC with CO2 sensor and after-heater
+    uvc.put(300, u32(0x0010))
+    uvc.put(430, u32(700))
+    uvc.put(574, u32(800))
+    uvc.put(140, f32(21.5))
+    for address in (344, 346, 348):
+        uvc.put(address, u32(22))
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    keys = {
+        registry_entry.unique_id.removeprefix(f"{entry.entry_id}_")
+        for registry_entry in er.async_entries_for_config_entry(
+            er.async_get(hass), entry.entry_id
+        )
+    }
+    assert keys >= {
+        "after_heater_active",
+        "after_heater_extract_control",
+        "after_heater_room_control",
+        "after_heater_supply_control",
+        "air_quality",
+        "air_quality_level",
+        "bypass_damper",
+        "carbon_dioxide",
+        "fireplace_mode",
+        "humidity",
+        "humidity_level",
+        "humidity_setpoint",
+        "internal_preheater_dutycycle",
+        "manual_bypass_mode",
+        "room_temperature",
+        "week_program_selection",
+    }
+
+    # The after-heater stays usable while the supply temperature does not apply
+    uvc.put(198, u32(255))
+    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    await coordinator.async_refresh()  # the cover reads the damper after the climate
+    await coordinator.async_refresh()
+    climate = hass.states.get(
+        entity_id(hass, entry, "climate", "after_heater_supply_control")
+    )
+    assert climate.state == "heat"
+    assert climate.attributes["current_temperature"] is None
 
 
 async def test_rejected_adaptive_write_keeps_poll(
@@ -520,6 +694,39 @@ async def test_dhcp_discovery(hass: HomeAssistant, uvc: FakeUVC) -> None:
 
     result = await start_dhcp_flow(hass, uvc.port)
     assert result["reason"] == "already_configured"
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_ignored_unit_can_be_added(hass: HomeAssistant, uvc: FakeUVC) -> None:
+    """Test that ignoring a discovered unit does not block a later setup."""
+    await start_dhcp_flow(hass, uvc.port)
+    ignored = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": SOURCE_IGNORE},
+        data={"unique_id": "1234", "title": "Dantherm"},
+    )
+    assert ignored["type"] is FlowResultType.CREATE_ENTRY
+    again = await start_dhcp_flow(hass, uvc.port)
+    assert again["reason"] == "already_configured"
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    for user_input in (
+        {"manufacturer": "Dantherm"},
+        {"use_discovery": False},
+        {"name": "Dantherm", "host": "127.0.0.1", "port": uvc.port},
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], user_input
+        )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    entry = result["result"]
+    assert entry.state is ConfigEntryState.LOADED
+    assert is_primary_entry(hass, entry.entry_id)
 
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
