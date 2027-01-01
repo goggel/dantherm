@@ -1,13 +1,15 @@
 """Fan implementation."""
 
+import asyncio
 from dataclasses import replace
 import logging
 from typing import Any
 
 from homeassistant.components.fan import FanEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.entity_platform import AddEntitiesCallback, EntityPlatform
 from homeassistant.util.percentage import (
     int_states_in_range,
     percentage_to_ranged_value,
@@ -16,7 +18,7 @@ from homeassistant.util.percentage import (
 
 from .const import DOMAIN
 from .device import DanthermDevice
-from .device_map import FANS, DanthermFanEntityDescription
+from .device_map import FANS, MANUFACTURER_FRAENKISCHE, DanthermFanEntityDescription
 from .entity import DanthermEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -65,6 +67,9 @@ class DanthermFan(FanEntity, DanthermEntity):
         """Initialize the fan."""
         super().__init__(device, description)
         self._attr_has_entity_name = True
+        if device.get_device_manufacturer == MANUFACTURER_FRAENKISCHE:
+            # The fan is the main entity and is named after the device
+            self._attr_name = None
         self.entity_description: DanthermFanEntityDescription = description
         self._attr_supported_features = description.supported_features
         self._attr_speed_count = int_states_in_range(description.speed_range)
@@ -73,6 +78,28 @@ class DanthermFan(FanEntity, DanthermEntity):
         self._attr_is_on = False
         self._attr_percentage = 0
         self._attr_preset_mode = None
+
+    @callback
+    def add_to_platform_start(
+        self,
+        hass: HomeAssistant,
+        platform: EntityPlatform,
+        parallel_updates: asyncio.Semaphore | None,
+    ) -> None:
+        """Remove an empty user name from a fan that has no name of its own.
+
+        Both mean that the fan is named after the device, but with a user name Home
+        Assistant ignores the suggested entity id and turns "ä" into "a".
+        """
+        super().add_to_platform_start(hass, platform, parallel_updates)
+        if self._device.get_device_manufacturer != MANUFACTURER_FRAENKISCHE:
+            return
+        registry = er.async_get(hass)
+        entity_id = registry.async_get_entity_id(
+            platform.domain, DOMAIN, self.unique_id
+        )
+        if entity_id and registry.async_get(entity_id).name == "":
+            registry.async_update_entity(entity_id, name=None)
 
     @property
     def is_on(self) -> bool | None:

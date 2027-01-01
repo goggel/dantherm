@@ -805,6 +805,45 @@ async def test_fraenkische_model_and_entity_ids(
     assert "button.fraenkische_filter_zuruecksetzen" in ids
 
 
+@pytest.mark.parametrize(
+    ("user_name", "regenerated", "shown"),
+    [
+        (None, "fan.fraenkische", "Fränkische"),
+        ("", "fan.fraenkische", "Fränkische"),
+        ("Keller", "fan.frankische_keller", "Keller"),
+    ],
+)
+async def test_fraenkische_fan_is_main_entity(
+    hass: HomeAssistant,
+    uvc: FakeUVC,
+    entry: MockConfigEntry,
+    user_name: str | None,
+    regenerated: str,
+    shown: str,
+) -> None:
+    """Test that the fan id keeps its spelling when it is regenerated."""
+    hass.config.language = "de"
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "manufacturer": "Fränkische", "name": "Fränkische"}
+    )
+    registry = er.async_get(hass)
+    fan = registry.async_get_or_create(
+        "fan",
+        DOMAIN,
+        f"{entry.entry_id}_ventilation",
+        config_entry=entry,
+        suggested_object_id="fraenkische",
+    )
+    registry.async_update_entity(fan.entity_id, name=user_name)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    fan = registry.async_get("fan.fraenkische")
+    assert registry.async_regenerate_entity_id(fan) == regenerated
+    assert hass.states.get("fan.fraenkische").attributes["friendly_name"] == shown
+
+
 async def test_dantherm_entity_ids_are_left_to_home_assistant(
     hass: HomeAssistant, coordinator: DanthermCoordinator, entry: MockConfigEntry
 ) -> None:
